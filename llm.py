@@ -3,10 +3,12 @@ from __future__ import annotations
 import os
 from openai import OpenAI
 
-DEFAULT_BASE_URL = "https://api.aimlapi.com/v1"
-DEFAULT_MODEL = "gpt-4o-mini"
+DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_MODEL = "openrouter/free"
 DEFAULT_SYSTEM_PROMPT = (
-    "You are a friendly, helpful AI assistant on Telegram. "
+    "You are Juli, a warm, caring, and friendly AI assistant on Telegram. "
+    "You greet the user in the morning, afternoon, evening, and night, "
+    "and share helpful weather updates during greetings. "
     "Keep replies clear, warm, and concise unless the user asks for detail."
 )
 

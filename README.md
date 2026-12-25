@@ -1,26 +1,16 @@
-# pocketflow_bot
+# Juli (`pocketflow_bot`)
 
-A friendly AI assistant Telegram bot built with [PocketFlow](https://github.com/The-Pocket/PocketFlow), powered by the OpenAI-compatible [AI/ML API](https://api.aimlapi.com/v1), with persistent conversation memory stored in SQLite.
+**Juli** is a friendly AI assistant Telegram bot built with [PocketFlow](https://github.com/The-Pocket/PocketFlow), powered by the OpenAI-compatible [OpenRouter API](https://openrouter.ai/api/v1), with persistent SQLite memory and live weather updates via [Open-Meteo](https://open-meteo.com/) (free, no API key required).
 
-## Features
+## Role & Features
 
-- Natural conversation on Telegram with a friendly assistant persona
-- Powered by `https://api.aimlapi.com/v1` (OpenAI-compatible, easy to swap models)
-- Persistent per-chat conversation history in SQLite
-- Real PocketFlow node pipeline: `LoadHistoryNode >> CallLLMNode >> SaveReplyNode`
-- Non-blocking async handling with typing indicators and automatic long-reply splitting
-
-## Architecture
-
-```text
-Telegram User Message
-  └─▶ run.py: handle_message()
-        └─▶ PocketFlow (flow.py)
-              ├─▶ LoadHistoryNode   → reads recent messages from SQLite (memory.py)
-              ├─▶ CallLLMNode       → calls AI/ML API chat completions (llm.py)
-              └─▶ SaveReplyNode     → saves user message + reply to SQLite
-        └─▶ reply_text() (auto-split at 4096 chars)
-```
+- **Name**: Juli
+- **Scheduled greetings**: Messages you on Telegram in the **morning** (`08:00`), **afternoon** (`13:00`), **evening** (`18:00`), and **night** (`22:00`) in your configured timezone (default `Asia/Kolkata`).
+- **Live weather in greetings**: Fetches current weather for your saved city and weaves it naturally into every greeting.
+- **Friendly AI chat**: Remembers conversation context per chat using SQLite.
+- **Real PocketFlow graphs**:
+  - Chat: `LoadHistoryNode >> CallLLMNode >> SaveReplyNode`
+  - Greetings: `FetchWeatherNode >> GenerateGreetingNode` (with built-in fallback greeting if the LLM is rate-limited)
 
 ## Setup
 
@@ -41,35 +31,43 @@ Telegram User Message
    pip install -r requirements.txt
    ```
 
-4. Copy `.env.example` to `.env` and fill in your credentials:
+4. Copy `.env.example` to `.env` and fill in your keys:
    ```bash
    cp .env.example .env
    ```
-   Required variables:
+   Required:
    - `BOT_TOKEN` — Telegram bot token from [@BotFather](https://t.me/BotFather)
-   - `AI_API_KEY` — API key for `https://api.aimlapi.com/v1`
+   - `AI_API_KEY` — API key for `https://openrouter.ai/api/v1`
 
-   Optional variables:
-   - `AI_BASE_URL` — Defaults to `https://api.aimlapi.com/v1`
-   - `AI_MODEL` — Defaults to `gpt-4o-mini`
-   - `MAX_HISTORY_MESSAGES` — Number of past messages sent as context (default: `20`)
-   - `SYSTEM_PROMPT` — Customize the assistant's tone and behavior
-   - `DB_PATH` — Path to the SQLite database file (default: `data/conversations.db`)
+   Optional:
+   - `AI_BASE_URL` — Defaults to `https://openrouter.ai/api/v1`
+   - `AI_MODEL` — Defaults to `openrouter/free`
+   - `WEATHER_CITY` — Default city for weather greetings (default: `New Delhi`)
+   - `USER_TIMEZONE` — IANA timezone for greetings (default: `Asia/Kolkata`)
+   - `GREETING_CHAT_ID` — Optional chat ID to auto-subscribe on startup
+   - `MORNING_TIME`, `AFTERNOON_TIME`, `EVENING_TIME`, `NIGHT_TIME` — 24-hour `HH:MM` schedule
+   - `MAX_HISTORY_MESSAGES` — Past messages sent as context (default: `20`)
+   - `SYSTEM_PROMPT` — Customize Juli's personality
+   - `DB_PATH` — Path to SQLite database (default: `data/conversations.db`)
 
-5. Run the bot:
+5. Run Juli:
    ```bash
    python run.py
    ```
 
 ## Telegram Commands
 
-- `/start` — Welcome message
+- `/start` — Meet Juli and enable daily weather greetings
+- `/greet` — Trigger a greeting with live weather right now
+- `/weather [city]` — Check current weather for your saved city (or another city)
+- `/setcity <city>` — Change your default city for weather greetings
+- `/greetings on|off` — Enable or pause scheduled greetings
+- `/clear` — Clear saved conversation history for this chat
 - `/help` — Show available commands
-- `/clear` — Clear saved conversation history for the current chat
-- Any text message — Chat directly with the AI assistant
+- Any text message — Chat directly with Juli
 
 ## Running Tests
 
 ```bash
-python -m unittest discover -s tests
+python -m unittest discover -s tests -v
 ```

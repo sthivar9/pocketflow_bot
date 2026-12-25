@@ -7,10 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from flow import run_chat_flow
+from flow import run_chat_flow, run_greeting_flow
 from llm import generate_reply
 from memory import ConversationMemory
-from run import split_message
+from run import get_current_period, split_message
+from weather import describe_weather_code, fetch_weather
 
 
 class ConversationMemoryTests(unittest.TestCase):
@@ -51,6 +52,19 @@ class ConversationMemoryTests(unittest.TestCase):
     def test_zero_limit_returns_empty(self) -> None:
         self.memory.add_message(1, "user", "Hi")
         self.assertEqual(self.memory.get_history(1, limit=0), [])
+
+    def test_subscriber_upsert_list_and_disable(self) -> None:
+        sub = self.memory.upsert_subscriber(101, city="Mumbai", timezone="Asia/Kolkata", enabled=True)
+        self.assertEqual(sub["city"], "Mumbai")
+        self.assertTrue(sub["enabled"])
+
+        self.memory.upsert_subscriber(102, city="Bengaluru", enabled=True)
+        active = self.memory.list_active_subscribers()
+        self.assertEqual(len(active), 2)
+
+        self.memory.disable_subscriber(101)
+        active = self.memory.list_active_subscribers()
+        self.assertEqual([s["chat_id"] for s in active], [102])
 
 
 class ChatFlowTests(unittest.TestCase):
@@ -109,6 +123,66 @@ class ChatFlowTests(unittest.TestCase):
         self.assertEqual(self.memory.get_history(99), [])
 
 
+class GreetingFlowTests(unittest.TestCase):
+    def test_greeting_flow_includes_weather_in_prompt(self) -> None:
+        captured: list[dict[str, str]] = []
+
+        def fake_weather(city: str) -> str:
+            return f"Weather in {city}: Clear sky, 24°C."
+
+        def fake_llm(messages: list[dict[str, str]]) -> str:
+            captured.extend(messages)
+            return "Good morning! It's a clear 24°C in Pune today."
+
+        result = run_greeting_flow("morning", "Pune", llm_fn=fake_llm, weather_fn=fake_weather)
+        self.assertEqual(result, "Good morning! It's a clear 24°C in Pune today.")
+        self.assertIn("Juli", captured[0]["content"])
+        self.assertIn("morning", captured[0]["content"])
+        self.assertIn("Weather in Pune: Clear sky, 24°C.", captured[0]["content"])
+
+    def test_greeting_flow_falls_back_when_llm_fails(self) -> None:
+        def fake_weather(city: str) -> str:
+            return f"Weather in {city}: Partly cloudy, 28°C."
+
+        def failing_llm(_messages: list[dict[str, str]]) -> str:
+            raise RuntimeError("rate limited")
+
+        result = run_greeting_flow("evening", "Mumbai", llm_fn=failing_llm, weather_fn=fake_weather)
+        self.assertIn("Good evening", result)
+        self.assertIn("Weather in Mumbai: Partly cloudy, 28°C.", result)
+
+
+class WeatherTests(unittest.TestCase):
+    def test_describe_weather_code(self) -> None:
+        self.assertEqual(describe_weather_code(0), "Clear sky")
+        self.assertEqual(describe_weather_code(63), "Moderate rain")
+        self.assertEqual(describe_weather_code(None), "Unknown conditions")
+
+    def test_fetch_weather_parses_open_meteo_response(self) -> None:
+        geo_resp = MagicMock()
+        geo_resp.json.return_value = {
+            "results": [{"name": "Pune", "country": "India", "latitude": 18.52, "longitude": 73.86}]
+        }
+        forecast_resp = MagicMock()
+        forecast_resp.json.return_value = {
+            "current": {
+                "temperature_2m": 26.5,
+                "apparent_temperature": 27.0,
+                "relative_humidity_2m": 55,
+                "weather_code": 2,
+                "wind_speed_10m": 12.3,
+            }
+        }
+        mock_client = MagicMock()
+        mock_client.get.side_effect = [geo_resp, forecast_resp]
+
+        report = fetch_weather("Pune", client=mock_client)
+        self.assertEqual(
+            report,
+            "Weather in Pune, India: Partly cloudy, 26.5°C (feels like 27.0°C), humidity 55%, wind 12.3 km/h.",
+        )
+
+
 class LLMClientTests(unittest.TestCase):
     def test_generate_reply_prepends_system_prompt(self) -> None:
         mock_client = MagicMock()
@@ -138,7 +212,7 @@ class LLMClientTests(unittest.TestCase):
                 generate_reply([{"role": "user", "content": "Hi"}])
 
 
-class SplitMessageTests(unittest.TestCase):
+class RunHelperTests(unittest.TestCase):
     def test_short_message_unchanged(self) -> None:
         self.assertEqual(split_message("hello", max_length=10), ["hello"])
 
@@ -147,6 +221,13 @@ class SplitMessageTests(unittest.TestCase):
         chunks = split_message(text, max_length=15)
         self.assertTrue(all(len(c) <= 15 for c in chunks))
         self.assertEqual(chunks, ["first line", "second line", "third line"])
+
+    def test_get_current_period(self) -> None:
+        self.assertEqual(get_current_period(8), "morning")
+        self.assertEqual(get_current_period(14), "afternoon")
+        self.assertEqual(get_current_period(19), "evening")
+        self.assertEqual(get_current_period(23), "night")
+        self.assertEqual(get_current_period(2), "night")
 
 
 if __name__ == "__main__":
