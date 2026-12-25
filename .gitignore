@@ -30,6 +30,13 @@ env/
 .env
 config.py
 
+# Local SQLite database
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
 # IDE
 .vscode/
 .idea/

@@ -1,43 +1,97 @@
-from pocketflow import Flow
-import json
-import yfinance as yf
-import requests
+from __future__ import annotations
 
-class StockFlow(Flow):
-    
-    def load_stocks(self):
-        with open("stocks.json") as f:
-            data = json.load(f)
-        return data["stocks"]
+from typing import Callable
 
-    def fetch_prices(self, stocks):
-        prices = {}
+from pocketflow import Flow, Node
 
-        for stock in stocks:
-            try:
-                ticker = yf.Ticker(f"{stock}.NS")
-                data = ticker.history(period="1d")
+from llm import generate_reply
+from memory import ConversationMemory
 
-                if data.empty:
-                    prices[stock] = "No Data"
-                    continue
+LLMCallable = Callable[[list[dict[str, str]]], str]
 
-                price = data["Close"].iloc[-1]
-                prices[stock] = round(price, 2)
 
-            except Exception:
-                prices[stock] = "Error"
+class LoadHistoryNode(Node):
+    """Loads recent conversation history for the chat and appends the new user message."""
 
-        return prices
+    def prep(self, shared: dict) -> tuple[ConversationMemory, int, int, str]:
+        return (
+            shared["memory"],
+            shared["chat_id"],
+            shared.get("history_limit", 20),
+            shared["user_message"],
+        )
 
-    def format_message(self, prices):
-        msg = "📊 Stock Prices:\n\n"
-        for k, v in prices.items():
-            msg += f"{k}: {v}\n"
-        return msg
+    def exec(self, inputs: tuple[ConversationMemory, int, int, str]) -> list[dict[str, str]]:
+        memory, chat_id, history_limit, user_message = inputs
+        history = memory.get_history(chat_id, limit=history_limit)
+        return [*history, {"role": "user", "content": user_message}]
 
-    def run_flow(self):
-        stocks = self.load_stocks()
-        prices = self.fetch_prices(stocks)
-        message = self.format_message(prices)
-        return message
+    def post(self, shared: dict, prep_res, exec_res: list[dict[str, str]]) -> str | None:
+        shared["messages"] = exec_res
+        return None
+
+
+class CallLLMNode(Node):
+    """Generates an assistant reply from the prepared message list."""
+
+    def prep(self, shared: dict) -> tuple[LLMCallable, list[dict[str, str]]]:
+        llm_fn = shared.get("llm_fn") or generate_reply
+        return llm_fn, shared["messages"]
+
+    def exec(self, inputs: tuple[LLMCallable, list[dict[str, str]]]) -> str:
+        llm_fn, messages = inputs
+        return llm_fn(messages)
+
+    def post(self, shared: dict, prep_res, exec_res: str) -> str | None:
+        shared["reply"] = exec_res
+        return None
+
+
+class SaveReplyNode(Node):
+    """Persists both the user prompt and assistant reply to SQLite after a successful call."""
+
+    def prep(self, shared: dict) -> tuple[ConversationMemory, int, str, str]:
+        return (
+            shared["memory"],
+            shared["chat_id"],
+            shared["user_message"],
+            shared["reply"],
+        )
+
+    def exec(self, inputs: tuple[ConversationMemory, int, str, str]) -> None:
+        memory, chat_id, user_message, reply = inputs
+        memory.add_message(chat_id, "user", user_message)
+        memory.add_message(chat_id, "assistant", reply)
+
+    def post(self, shared: dict, prep_res, exec_res: None) -> str | None:
+        return None
+
+
+def build_chat_flow() -> Flow:
+    """Build the PocketFlow graph: LoadHistoryNode >> CallLLMNode >> SaveReplyNode."""
+    load_history = LoadHistoryNode()
+    call_llm = CallLLMNode()
+    save_reply = SaveReplyNode()
+    load_history >> call_llm >> save_reply
+    return Flow(start=load_history)
+
+
+def run_chat_flow(
+    chat_id: int,
+    user_message: str,
+    memory: ConversationMemory,
+    *,
+    history_limit: int = 20,
+    llm_fn: LLMCallable | None = None,
+) -> str:
+    """Run the assistant PocketFlow pipeline and return the generated reply."""
+    shared: dict = {
+        "chat_id": chat_id,
+        "user_message": user_message,
+        "memory": memory,
+        "history_limit": history_limit,
+        "llm_fn": llm_fn,
+    }
+    flow = build_chat_flow()
+    flow.run(shared)
+    return shared["reply"]

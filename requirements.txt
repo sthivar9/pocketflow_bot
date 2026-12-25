@@ -1,5 +1,4 @@
-pocketflow
-requests
-python-telegram-bot
-yfinance
-python-dotenv
+pocketflow>=0.0.1
+openai>=1.0.0
+python-telegram-bot>=21.0
+python-dotenv>=1.0.0
