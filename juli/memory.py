@@ -4,9 +4,9 @@ import os
 import sqlite3
 from pathlib import Path
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "conversations.db"
-DEFAULT_CITY = "New Delhi"
-DEFAULT_TIMEZONE = "Asia/Kolkata"
+from juli.config import DEFAULT_CITY, DEFAULT_TIMEZONE
+
+DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "conversations.db"
 
 
 class ConversationMemory:

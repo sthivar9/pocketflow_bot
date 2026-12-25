@@ -3,14 +3,7 @@ from __future__ import annotations
 import os
 from openai import OpenAI
 
-DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_MODEL = "openrouter/free"
-DEFAULT_SYSTEM_PROMPT = (
-    "You are Juli, a warm, caring, and friendly AI assistant on Telegram. "
-    "You greet the user in the morning, afternoon, evening, and night, "
-    "and share helpful weather updates during greetings. "
-    "Keep replies clear, warm, and concise unless the user asks for detail."
-)
+from juli.config import DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT
 
 
 def create_client(
@@ -31,7 +24,7 @@ def generate_reply(
     model: str | None = None,
     system_prompt: str | None = None,
 ) -> str:
-    """Send conversation messages to the OpenAI-compatible AI/ML API endpoint."""
+    """Send conversation messages to the OpenAI-compatible OpenRouter API endpoint."""
     active_client = client or create_client()
     active_model = model or os.getenv("AI_MODEL") or DEFAULT_MODEL
     active_prompt = system_prompt or os.getenv("SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT

@@ -1,42 +1,53 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Callable
 
 from pocketflow import Flow, Node
 
-from llm import generate_reply
-from memory import ConversationMemory
-from weather import fetch_weather
+from juli.llm import generate_reply
+from juli.memory import ConversationMemory
+from juli.time_utils import (
+    PERIOD_GREETING_FALLBACKS,
+    format_time_context,
+    get_care_guidance,
+)
+from juli.weather import fetch_weather
 
 logger = logging.getLogger(__name__)
 
 LLMCallable = Callable[[list[dict[str, str]]], str]
 WeatherCallable = Callable[[str], str]
 
-PERIOD_GREETING_FALLBACKS: dict[str, str] = {
-    "morning": "Good morning! ☀️ Hope you have a bright and wonderful day ahead!",
-    "afternoon": "Good afternoon! 🌤️ Hope your day is going smoothly!",
-    "evening": "Good evening! 🌆 Hope you had a great day and get to relax!",
-    "night": "Good night! 🌙 Wishing you a peaceful and restful sleep!",
-}
-
 
 class LoadHistoryNode(Node):
-    """Loads recent conversation history for the chat and appends the new user message."""
+    """Loads recent chat history, injects time/city context, and appends the user message."""
 
-    def prep(self, shared: dict) -> tuple[ConversationMemory, int, int, str]:
+    def prep(
+        self, shared: dict
+    ) -> tuple[ConversationMemory, int, int, str, str | None, datetime | None, str | None]:
         return (
             shared["memory"],
             shared["chat_id"],
             shared.get("history_limit", 20),
             shared["user_message"],
+            shared.get("timezone"),
+            shared.get("now"),
+            shared.get("city"),
         )
 
-    def exec(self, inputs: tuple[ConversationMemory, int, int, str]) -> list[dict[str, str]]:
-        memory, chat_id, history_limit, user_message = inputs
+    def exec(
+        self,
+        inputs: tuple[ConversationMemory, int, int, str, str | None, datetime | None, str | None],
+    ) -> list[dict[str, str]]:
+        memory, chat_id, history_limit, user_message, tz_name, now, city = inputs
         history = memory.get_history(chat_id, limit=history_limit)
-        return [*history, {"role": "user", "content": user_message}]
+        time_context = {
+            "role": "system",
+            "content": format_time_context(now=now, tz_name=tz_name, city=city),
+        }
+        return [*history, time_context, {"role": "user", "content": user_message}]
 
     def post(self, shared: dict, prep_res, exec_res: list[dict[str, str]]) -> str | None:
         shared["messages"] = exec_res
@@ -100,25 +111,42 @@ class FetchWeatherNode(Node):
 
 
 class GenerateGreetingNode(Node):
-    """Generates Juli's warm greeting for the given time of day including weather data."""
+    """Generates Juli's time-aware greeting including meal/sleep care and weather data."""
 
-    def prep(self, shared: dict) -> tuple[LLMCallable, str, str]:
+    def prep(self, shared: dict) -> tuple[LLMCallable, str, str, str | None, str | None, datetime | None]:
         llm_fn = shared.get("llm_fn") or generate_reply
-        return llm_fn, shared["period"], shared["weather_info"]
-
-    def exec(self, inputs: tuple[LLMCallable, str, str]) -> str:
-        llm_fn, period, weather_info = inputs
-        prompt = (
-            f"Send a warm, short {period} greeting as Juli to your user on Telegram. "
-            f"Naturally include this live weather update in your message:\n{weather_info}\n"
-            f"Keep it friendly and concise (2-4 sentences)."
+        return (
+            llm_fn,
+            shared["period"],
+            shared["weather_info"],
+            shared.get("city"),
+            shared.get("timezone"),
+            shared.get("now"),
         )
+
+    def exec(
+        self,
+        inputs: tuple[LLMCallable, str, str, str | None, str | None, datetime | None],
+    ) -> str:
+        llm_fn, period, weather_info, city, tz_name, now = inputs
+        care_guidance = get_care_guidance(period)
+        prompt = (
+            f"Send a warm, short {period} greeting as Juli, a friendly assistant, on Telegram.\n"
+            f"Use friendly emojis naturally. Always say 'IST' instead of 'Asia/Kolkata' or 'Kolkata time'.\n"
+            f"Time-of-day guidance: {care_guidance}\n"
+            f"Naturally include this live weather update in your message:\n{weather_info}\n"
+            f"Keep it friendly, caring, and concise (2-4 sentences)."
+        )
+        time_context = {
+            "role": "system",
+            "content": format_time_context(now=now, tz_name=tz_name, city=city),
+        }
         try:
-            return llm_fn([{"role": "user", "content": prompt}])
+            return llm_fn([time_context, {"role": "user", "content": prompt}])
         except Exception:
             logger.exception("LLM greeting generation failed; using fallback for period=%s", period)
-            fallback = PERIOD_GREETING_FALLBACKS.get(period, "Hello! Hope you're doing great!")
-            return f"{fallback}\n\n{weather_info}"
+            fallback = PERIOD_GREETING_FALLBACKS.get(period, "Hello! 😊 Hope you're doing great!")
+            return f"{fallback}\n\n🌤️ {weather_info}"
 
     def post(self, shared: dict, prep_res, exec_res: str) -> str | None:
         shared["greeting"] = exec_res
@@ -148,14 +176,20 @@ def run_chat_flow(
     memory: ConversationMemory,
     *,
     history_limit: int = 20,
+    timezone: str | None = None,
+    city: str | None = None,
+    now: datetime | None = None,
     llm_fn: LLMCallable | None = None,
 ) -> str:
-    """Run Juli's chat PocketFlow pipeline and return the generated reply."""
+    """Run Juli's time-aware chat PocketFlow pipeline and return the generated reply."""
     shared: dict = {
         "chat_id": chat_id,
         "user_message": user_message,
         "memory": memory,
         "history_limit": history_limit,
+        "timezone": timezone,
+        "city": city,
+        "now": now,
         "llm_fn": llm_fn,
     }
     flow = build_chat_flow()
@@ -167,13 +201,17 @@ def run_greeting_flow(
     period: str,
     city: str,
     *,
+    timezone: str | None = None,
+    now: datetime | None = None,
     llm_fn: LLMCallable | None = None,
     weather_fn: WeatherCallable | None = None,
 ) -> str:
-    """Run Juli's greeting + weather PocketFlow pipeline and return the message."""
+    """Run Juli's time-aware greeting + weather PocketFlow pipeline and return the message."""
     shared: dict = {
         "period": period,
         "city": city,
+        "timezone": timezone,
+        "now": now,
         "llm_fn": llm_fn,
         "weather_fn": weather_fn,
     }

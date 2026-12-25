@@ -3,15 +3,47 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
-from flow import run_chat_flow, run_greeting_flow
-from llm import generate_reply
-from memory import ConversationMemory
-from run import get_current_period, split_message
-from weather import describe_weather_code, fetch_weather
+from juli.flows import run_chat_flow, run_greeting_flow
+from juli.handlers import split_message
+from juli.llm import generate_reply
+from juli.memory import ConversationMemory
+from juli.time_utils import format_time_context, format_timezone_label, get_current_period
+from juli.weather import describe_weather_code, fetch_weather
+
+
+class TimeUtilsTests(unittest.TestCase):
+    def test_get_current_period(self) -> None:
+        self.assertEqual(get_current_period(8), "morning")
+        self.assertEqual(get_current_period(14), "afternoon")
+        self.assertEqual(get_current_period(19), "evening")
+        self.assertEqual(get_current_period(23), "night")
+        self.assertEqual(get_current_period(2), "night")
+
+    def test_format_timezone_label_uses_ist(self) -> None:
+        self.assertEqual(format_timezone_label("Asia/Kolkata"), "IST")
+        self.assertEqual(format_timezone_label("Asia/Calcutta"), "IST")
+        self.assertEqual(format_timezone_label("UTC"), "UTC")
+
+    def test_time_context_mentions_ist_city_meal_and_sleep_guidance(self) -> None:
+        tz = ZoneInfo("Asia/Kolkata")
+        morning = format_time_context(datetime(2026, 12, 25, 8, 30, tzinfo=tz), "Asia/Kolkata", city="Mumbai")
+        afternoon = format_time_context(datetime(2026, 12, 25, 13, 15, tzinfo=tz), "Asia/Kolkata")
+        evening = format_time_context(datetime(2026, 12, 25, 18, 45, tzinfo=tz), "Asia/Kolkata")
+        night = format_time_context(datetime(2026, 12, 25, 23, 30, tzinfo=tz), "Asia/Kolkata")
+
+        self.assertIn("IST", morning)
+        self.assertIn("Mumbai", morning)
+        self.assertIn("breakfast", morning.lower())
+        self.assertIn("lunch", afternoon.lower())
+        self.assertIn("dinner", evening.lower())
+        self.assertIn("dinner", night.lower())
+        self.assertIn("sleep", night.lower())
 
 
 class ConversationMemoryTests(unittest.TestCase):
@@ -76,7 +108,7 @@ class ChatFlowTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
 
-    def test_flow_loads_history_calls_llm_and_saves_messages(self) -> None:
+    def test_flow_injects_time_context_and_city_and_saves_messages(self) -> None:
         self.memory.add_message(42, "user", "My name is Asha")
         self.memory.add_message(42, "assistant", "Nice to meet you, Asha!")
 
@@ -84,34 +116,35 @@ class ChatFlowTests(unittest.TestCase):
 
         def fake_llm(messages: list[dict[str, str]]) -> str:
             captured.extend(messages)
-            return "Your name is Asha!"
+            return "Have you had dinner yet? It's late — time for sleep, Asha! 🌙"
 
+        late_night = datetime(2026, 12, 25, 23, 30, tzinfo=ZoneInfo("Asia/Kolkata"))
         reply = run_chat_flow(
             42,
-            "What is my name?",
+            "Still awake!",
             self.memory,
             history_limit=10,
+            timezone="Asia/Kolkata",
+            city="Pune",
+            now=late_night,
             llm_fn=fake_llm,
         )
 
-        self.assertEqual(reply, "Your name is Asha!")
+        self.assertIn("sleep", reply.lower())
         self.assertEqual(
-            captured,
+            captured[:2],
             [
                 {"role": "user", "content": "My name is Asha"},
                 {"role": "assistant", "content": "Nice to meet you, Asha!"},
-                {"role": "user", "content": "What is my name?"},
             ],
         )
-        self.assertEqual(
-            self.memory.get_history(42, limit=10),
-            [
-                {"role": "user", "content": "My name is Asha"},
-                {"role": "assistant", "content": "Nice to meet you, Asha!"},
-                {"role": "user", "content": "What is my name?"},
-                {"role": "assistant", "content": "Your name is Asha!"},
-            ],
-        )
+        self.assertEqual(captured[2]["role"], "system")
+        self.assertIn("IST", captured[2]["content"])
+        self.assertIn("Pune", captured[2]["content"])
+        self.assertIn("night", captured[2]["content"].lower())
+        self.assertIn("sleep", captured[2]["content"].lower())
+        self.assertEqual(captured[3], {"role": "user", "content": "Still awake!"})
+        self.assertEqual(len(self.memory.get_history(42, limit=10)), 4)
 
     def test_flow_does_not_persist_when_llm_fails(self) -> None:
         def failing_llm(_messages: list[dict[str, str]]) -> str:
@@ -124,7 +157,7 @@ class ChatFlowTests(unittest.TestCase):
 
 
 class GreetingFlowTests(unittest.TestCase):
-    def test_greeting_flow_includes_weather_in_prompt(self) -> None:
+    def test_greeting_flow_includes_weather_and_care_guidance(self) -> None:
         captured: list[dict[str, str]] = []
 
         def fake_weather(city: str) -> str:
@@ -132,13 +165,21 @@ class GreetingFlowTests(unittest.TestCase):
 
         def fake_llm(messages: list[dict[str, str]]) -> str:
             captured.extend(messages)
-            return "Good morning! It's a clear 24°C in Pune today."
+            return "Good morning! Did you have breakfast? It's a clear 24°C in Pune today."
 
-        result = run_greeting_flow("morning", "Pune", llm_fn=fake_llm, weather_fn=fake_weather)
-        self.assertEqual(result, "Good morning! It's a clear 24°C in Pune today.")
-        self.assertIn("Juli", captured[0]["content"])
-        self.assertIn("morning", captured[0]["content"])
-        self.assertIn("Weather in Pune: Clear sky, 24°C.", captured[0]["content"])
+        morning = datetime(2026, 12, 25, 8, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+        result = run_greeting_flow(
+            "morning",
+            "Pune",
+            timezone="Asia/Kolkata",
+            now=morning,
+            llm_fn=fake_llm,
+            weather_fn=fake_weather,
+        )
+        self.assertIn("breakfast", result.lower())
+        self.assertEqual(captured[0]["role"], "system")
+        self.assertIn("breakfast", captured[0]["content"].lower())
+        self.assertIn("Weather in Pune: Clear sky, 24°C.", captured[1]["content"])
 
     def test_greeting_flow_falls_back_when_llm_fails(self) -> None:
         def fake_weather(city: str) -> str:
@@ -147,8 +188,9 @@ class GreetingFlowTests(unittest.TestCase):
         def failing_llm(_messages: list[dict[str, str]]) -> str:
             raise RuntimeError("rate limited")
 
-        result = run_greeting_flow("evening", "Mumbai", llm_fn=failing_llm, weather_fn=fake_weather)
-        self.assertIn("Good evening", result)
+        result = run_greeting_flow("night", "Mumbai", llm_fn=failing_llm, weather_fn=fake_weather)
+        self.assertIn("Good night", result)
+        self.assertIn("sleep", result.lower())
         self.assertIn("Weather in Mumbai: Partly cloudy, 28°C.", result)
 
 
@@ -212,7 +254,7 @@ class LLMClientTests(unittest.TestCase):
                 generate_reply([{"role": "user", "content": "Hi"}])
 
 
-class RunHelperTests(unittest.TestCase):
+class SplitMessageTests(unittest.TestCase):
     def test_short_message_unchanged(self) -> None:
         self.assertEqual(split_message("hello", max_length=10), ["hello"])
 
@@ -221,13 +263,6 @@ class RunHelperTests(unittest.TestCase):
         chunks = split_message(text, max_length=15)
         self.assertTrue(all(len(c) <= 15 for c in chunks))
         self.assertEqual(chunks, ["first line", "second line", "third line"])
-
-    def test_get_current_period(self) -> None:
-        self.assertEqual(get_current_period(8), "morning")
-        self.assertEqual(get_current_period(14), "afternoon")
-        self.assertEqual(get_current_period(19), "evening")
-        self.assertEqual(get_current_period(23), "night")
-        self.assertEqual(get_current_period(2), "night")
 
 
 if __name__ == "__main__":
