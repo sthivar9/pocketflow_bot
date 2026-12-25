@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from juli.config import BotConfig
-from juli.flows import run_chat_flow, run_greeting_flow
+from juli.flows import run_agent_flow, run_greeting_flow
 from juli.memory import ConversationMemory
-from juli.time_utils import format_timezone_label, get_current_period, get_local_now
-from juli.weather import fetch_weather
+from juli.monitor import analyze_chat_silently
+from juli.time_utils import format_timezone_label, format_utc_for_display, get_current_period, get_local_now
+from juli.tools.registry import ToolContext, ToolRegistry
+from juli.tools.weather import fetch_weather
+from juli.tools.webhooks import _describe_actions
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +43,27 @@ def split_message(text: str, max_length: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> l
     return chunks
 
 
+def _confirmation_keyboard(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Confirm", callback_data=f"confirm:{token}"),
+                InlineKeyboardButton("❌ Cancel", callback_data=f"cancel:{token}"),
+            ]
+        ]
+    )
+
+
+async def _safe_edit_text(message, text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            logger.debug("Could not edit status message: %s", exc)
+    except Exception:
+        logger.debug("Failed to edit status message", exc_info=True)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_chat:
         return
@@ -55,8 +81,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"🌤️ Afternoon: {schedule['afternoon']} {tz_label}\n"
         f"🌆 Evening: {schedule['evening']} {tz_label}\n"
         f"🌙 Night: {schedule['night']} {tz_label}\n\n"
-        "Use /setcity <city> to change your city, /greet to say hi now, "
-        "/weather for live weather, or /help for all commands! ✨"
+        "You can ask me anything — search the web, read links, check weather/news/stocks, "
+        "manage notes/to-dos/reminders, or trigger connected apps! ✨\n"
+        "Use /help to see commands anytime. 💬"
     )
 
 
@@ -67,12 +94,17 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "I'm Juli, your friendly assistant! 😊 Here's what I can do:\n"
         "/start - Meet Juli & enable daily weather greetings\n"
         "/greet - Send a greeting with live weather right now\n"
-        "/weather [city] - Check current weather\n"
+        "/weather [city] - Weather, 3-day forecast, UV & air quality\n"
         "/setcity <city> - Set your default city for weather & chat\n"
         "/greetings on|off - Turn scheduled greetings on or off\n"
-        "/clear - Forget our conversation history in this chat\n"
+        "/memory [delete <id>] - View or remove saved long-term facts\n"
+        "/notes - View saved notes\n"
+        "/todos - View active to-do items\n"
+        "/reminders - View reminders & scheduled cron tasks\n"
+        "/hooks - List configured external app webhooks\n"
+        "/clear - Clear chat history (long-term facts stay saved)\n"
         "/help - Show this help message\n\n"
-        "Or just send me any message to chat! 💬"
+        "Or just talk naturally — I can use multiple tools for you! 💬✨"
     )
 
 
@@ -134,7 +166,7 @@ async def weather_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
     try:
-        report = await asyncio.to_thread(fetch_weather, city)
+        report = await asyncio.to_thread(fetch_weather, city, include_forecast=True, forecast_days=3)
     except Exception:
         logger.exception("Failed to fetch weather for city=%s", city)
         await update.message.reply_text(
@@ -152,24 +184,125 @@ async def greet_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     memory: ConversationMemory = context.bot_data["memory"]
     config: BotConfig = context.bot_data["config"]
     llm_fn = context.bot_data["llm_fn"]
-    sub = await asyncio.to_thread(memory.get_subscriber, update.effective_chat.id)
+    chat_id = update.effective_chat.id
+    sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
     city = sub["city"] if sub else config.default_city
     tz_name = sub["timezone"] if sub else config.default_timezone
+    traits = await asyncio.to_thread(memory.list_personality_traits, chat_id) if config.is_chat_allowed(chat_id) else []
 
     now = get_local_now(tz_name)
     period = get_current_period(now.hour)
 
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
+    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
     greeting = await asyncio.to_thread(
         run_greeting_flow,
         period,
         city,
         timezone=tz_name,
         now=now,
+        personality_traits=traits,
         llm_fn=llm_fn,
     )
     for chunk in split_message(greeting):
         await update.message.reply_text(chunk)
+
+
+async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    chat_id = update.effective_chat.id
+    if not config.is_chat_allowed(chat_id):
+        await update.message.reply_text("Personal memory commands are restricted to allowlisted chats. 🔒")
+        return
+
+    memory: ConversationMemory = context.bot_data["memory"]
+    if context.args and len(context.args) >= 2 and context.args[0].lower() in {"delete", "forget", "rm"}:
+        try:
+            fact_id = int(context.args[1])
+        except ValueError:
+            await update.message.reply_text("Usage: /memory delete <id> 😊")
+            return
+        deleted = await asyncio.to_thread(memory.delete_fact, chat_id, fact_id=fact_id)
+        msg = f"Forgot fact #{fact_id}! 😊" if deleted else f"I couldn't find fact #{fact_id}. 😅"
+        await update.message.reply_text(msg)
+        return
+
+    facts = await asyncio.to_thread(memory.list_facts, chat_id)
+    if not facts:
+        await update.message.reply_text("No long-term facts saved yet! Tell me anything you'd like me to remember. 🧠😊")
+        return
+    lines = ["🧠 Saved long-term facts (survive /clear):"]
+    for f in facts:
+        lines.append(f"#{f['id']} {f['key']}: {f['value']}")
+    lines.append("\nUse /memory delete <id> to remove one.")
+    await update.message.reply_text("\n".join(lines))
+
+
+async def notes_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    chat_id = update.effective_chat.id
+    if not config.is_chat_allowed(chat_id):
+        await update.message.reply_text("Notes are restricted to allowlisted chats. 🔒")
+        return
+    memory: ConversationMemory = context.bot_data["memory"]
+    notes = await asyncio.to_thread(memory.list_notes, chat_id)
+    if not notes:
+        await update.message.reply_text("You don't have any notes yet! Just ask me to save one. 📝😊")
+        return
+    lines = ["📝 Your notes:"] + [f"#{n['id']} {n['title']}: {n['content']}" for n in notes]
+    await update.message.reply_text("\n".join(lines))
+
+
+async def todos_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    chat_id = update.effective_chat.id
+    if not config.is_chat_allowed(chat_id):
+        await update.message.reply_text("To-dos are restricted to allowlisted chats. 🔒")
+        return
+    memory: ConversationMemory = context.bot_data["memory"]
+    todos = await asyncio.to_thread(memory.list_todos, chat_id, include_done=False)
+    if not todos:
+        await update.message.reply_text("Your to-do list is all clear! 🎉")
+        return
+    lines = ["✅ Active to-dos:"] + [f"#{t['id']} ☐ {t['task']}" for t in todos]
+    await update.message.reply_text("\n".join(lines))
+
+
+async def reminders_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    chat_id = update.effective_chat.id
+    if not config.is_chat_allowed(chat_id):
+        await update.message.reply_text("Reminders are restricted to allowlisted chats. 🔒")
+        return
+    memory: ConversationMemory = context.bot_data["memory"]
+    reminders = await asyncio.to_thread(memory.list_reminders, chat_id, active_only=True)
+    if not reminders:
+        await update.message.reply_text("No active reminders or scheduled tasks yet! ⏰😊")
+        return
+    lines = ["⏰ Active reminders & scheduled tasks:"]
+    for r in reminders:
+        when = format_utc_for_display(r["next_run_at"], r["timezone"])
+        tag = "AI task" if r["kind"] == "task" else "Reminder"
+        lines.append(f"#{r['id']} [{tag} | {r['schedule_type']} {r['schedule_value']}] {when} — {r['message']}")
+    await update.message.reply_text("\n".join(lines))
+
+
+async def hooks_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    if not config.is_chat_allowed(update.effective_chat.id):
+        await update.message.reply_text("External app webhooks are restricted to allowlisted chats. 🔒")
+        return
+    text = await asyncio.to_thread(_describe_actions, config.webhooks_config_path)
+    await update.message.reply_text(f"🔌 Connected app webhooks:\n\n{text}")
 
 
 async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -179,9 +312,81 @@ async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     chat_id = update.effective_chat.id
     deleted = await asyncio.to_thread(memory.clear_history, chat_id)
     if deleted:
-        await update.message.reply_text("All cleared! 😊 We're starting fresh! ✨")
+        await update.message.reply_text(
+            "Chat history cleared! 😊 Your saved long-term facts stay remembered (/memory). ✨"
+        )
     else:
         await update.message.reply_text("Our conversation history is already empty! 😊")
+
+
+async def handle_confirmation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data or not query.message:
+        return
+    await query.answer()
+
+    if ":" not in query.data:
+        return
+    decision, token = query.data.split(":", 1)
+    if decision not in {"confirm", "cancel"}:
+        return
+
+    memory: ConversationMemory = context.bot_data["memory"]
+    config: BotConfig = context.bot_data["config"]
+    registry: ToolRegistry = context.bot_data["registry"]
+    llm_fn = context.bot_data["llm_fn"]
+    chat_id = query.message.chat_id
+
+    pending = await asyncio.to_thread(memory.get_pending_action, token)
+    if not pending or pending["chat_id"] != chat_id:
+        await _safe_edit_text(query.message, "That confirmation request is no longer available. 😅")
+        return
+
+    if pending["status"] != "pending":
+        await _safe_edit_text(query.message, f"Already handled ({pending['status']}). 😊")
+        return
+
+    expires_at = datetime.fromisoformat(pending["expires_at"])
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) > expires_at:
+        await asyncio.to_thread(memory.resolve_pending_action, token, "expired")
+        await _safe_edit_text(query.message, "That confirmation expired. Please ask again if you still want me to do it! ⏰")
+        return
+
+    if decision == "cancel":
+        await asyncio.to_thread(memory.resolve_pending_action, token, "cancelled")
+        await _safe_edit_text(query.message, f"Cancelled: {pending['summary']} ❌")
+        return
+
+    resolved = await asyncio.to_thread(memory.resolve_pending_action, token, "confirmed")
+    if not resolved:
+        await _safe_edit_text(query.message, "Already handled! 😊")
+        return
+
+    sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
+    tz_name = sub["timezone"] if sub else config.default_timezone
+    city = sub["city"] if sub else config.default_city
+    ctx = ToolContext(
+        chat_id=chat_id,
+        memory=memory,
+        config=config,
+        timezone=tz_name,
+        city=city,
+        now=get_local_now(tz_name),
+        llm_fn=llm_fn,
+        depth=0,
+        is_allowed=config.is_chat_allowed(chat_id),
+    )
+    result = await asyncio.to_thread(
+        registry.execute,
+        pending["tool_name"],
+        pending["args"],
+        ctx,
+        confirmed=True,
+    )
+    emoji = "✅" if result.ok else "⚠️"
+    await _safe_edit_text(query.message, f"{emoji} {result.output}")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -195,6 +400,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     memory: ConversationMemory = context.bot_data["memory"]
     config: BotConfig = context.bot_data["config"]
+    registry: ToolRegistry = context.bot_data["registry"]
     llm_fn = context.bot_data["llm_fn"]
     sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
     tz_name = sub["timezone"] if sub else config.default_timezone
@@ -202,25 +408,48 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     now = get_local_now(tz_name)
 
     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    status_msg = await update.message.reply_text("Thinking... 🤔")
+
+    loop = asyncio.get_running_loop()
+
+    def on_status(label: str) -> None:
+        asyncio.run_coroutine_threadsafe(_safe_edit_text(status_msg, label), loop)
 
     try:
-        reply = await asyncio.to_thread(
-            run_chat_flow,
+        outcome = await asyncio.to_thread(
+            run_agent_flow,
             chat_id,
             user_text,
             memory,
-            history_limit=config.history_limit,
+            config,
+            registry=registry,
             timezone=tz_name,
             city=city,
             now=now,
             llm_fn=llm_fn,
+            on_status=on_status,
         )
     except Exception:
         logger.exception("Failed to generate reply for chat_id=%s", chat_id)
-        await update.message.reply_text(
-            "Sorry, I ran into a hiccup trying to reply. 😅 Please try again in a moment!"
+        await _safe_edit_text(
+            status_msg,
+            "Sorry, I ran into a hiccup trying to reply. 😅 Please try again in a moment!",
         )
         return
 
-    for chunk in split_message(reply):
-        await update.message.reply_text(chunk)
+    reply_markup = (
+        _confirmation_keyboard(outcome.pending_action["token"])
+        if outcome.pending_action
+        else None
+    )
+    chunks = split_message(outcome.reply)
+    await _safe_edit_text(status_msg, chunks[0], reply_markup=reply_markup if len(chunks) == 1 else None)
+    for idx, chunk in enumerate(chunks[1:], start=1):
+        markup = reply_markup if idx == len(chunks) - 1 else None
+        await update.message.reply_text(chunk, reply_markup=markup)
+
+    # Fire-and-forget silent batch check (runs only if >= ANALYSIS_BATCH_SIZE unanalyzed messages).
+    if config.is_chat_allowed(chat_id):
+        asyncio.create_task(
+            asyncio.to_thread(analyze_chat_silently, memory, chat_id, config, llm_fn=llm_fn)
+        )

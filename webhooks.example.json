@@ -1,0 +1,37 @@
+{
+  "actions": {
+    "post_tweet": {
+      "description": "Publish a tweet/post on X (Twitter) via your n8n, Make, or Zapier webhook.",
+      "url": "${WEBHOOK_TWITTER_URL}",
+      "method": "POST",
+      "headers": {
+        "Authorization": "Bearer ${WEBHOOK_AUTH_TOKEN}"
+      },
+      "parameters": {
+        "text": "string (required) - The tweet content to publish"
+      }
+    },
+    "send_whatsapp": {
+      "description": "Send a WhatsApp message via your n8n, Make, or Zapier webhook.",
+      "url": "${WEBHOOK_WHATSAPP_URL}",
+      "method": "POST",
+      "headers": {
+        "Authorization": "Bearer ${WEBHOOK_AUTH_TOKEN}"
+      },
+      "parameters": {
+        "to": "string (required) - Recipient phone number or contact label",
+        "message": "string (required) - Message text to send"
+      }
+    },
+    "send_email": {
+      "description": "Send an email via your automation webhook.",
+      "url": "${WEBHOOK_EMAIL_URL}",
+      "method": "POST",
+      "parameters": {
+        "to": "string (required) - Recipient email address",
+        "subject": "string (required) - Email subject",
+        "body": "string (required) - Email body"
+      }
+    }
+  }
+}

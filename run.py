@@ -4,22 +4,29 @@ import logging
 from functools import partial
 
 from dotenv import load_dotenv
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters
+from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 from juli.config import BotConfig
 from juli.handlers import (
     clear_command,
     greet_command,
     greetings_command,
+    handle_confirmation_callback,
     handle_message,
     help_command,
+    hooks_command,
+    memory_command,
+    notes_command,
+    reminders_command,
     setcity_command,
     start,
+    todos_command,
     weather_command,
 )
 from juli.llm import create_client, generate_reply
 from juli.memory import ConversationMemory
 from juli.scheduler import post_init, post_shutdown
+from juli.tools.registry import build_default_registry
 
 load_dotenv()
 
@@ -27,6 +34,10 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+# Prevent HTTP clients from logging full Telegram bot token URLs.
+for noisy_logger in ("httpx", "httpx2", "httpcore", "httpcore2"):
+    logging.getLogger(noisy_logger).setLevel(logging.WARNING)
+
 logger = logging.getLogger(__name__)
 
 
@@ -42,11 +53,12 @@ def main() -> None:
         memory.upsert_subscriber(config.greeting_chat_id, enabled=True)
         logger.info("Registered GREETING_CHAT_ID=%s for Juli greetings", config.greeting_chat_id)
 
+    registry = build_default_registry(config)
     client = create_client(api_key=config.ai_api_key, base_url=config.ai_base_url)
     llm_fn = partial(
         generate_reply,
         client=client,
-        model=config.ai_model,
+        models=config.ai_models,
         system_prompt=config.system_prompt,
     )
 
@@ -59,6 +71,7 @@ def main() -> None:
     )
     app.bot_data["config"] = config
     app.bot_data["memory"] = memory
+    app.bot_data["registry"] = registry
     app.bot_data["llm_fn"] = llm_fn
 
     app.add_handler(CommandHandler("start", start))
@@ -67,10 +80,20 @@ def main() -> None:
     app.add_handler(CommandHandler("weather", weather_command))
     app.add_handler(CommandHandler("setcity", setcity_command))
     app.add_handler(CommandHandler("greetings", greetings_command))
+    app.add_handler(CommandHandler("memory", memory_command))
+    app.add_handler(CommandHandler("notes", notes_command))
+    app.add_handler(CommandHandler("todos", todos_command))
+    app.add_handler(CommandHandler("reminders", reminders_command))
+    app.add_handler(CommandHandler("hooks", hooks_command))
     app.add_handler(CommandHandler("clear", clear_command))
+    app.add_handler(CallbackQueryHandler(handle_confirmation_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    logger.info("Juli (modular PocketFlow AI assistant) is running...")
+    logger.info(
+        "Juli (smart multi-tool PocketFlow assistant) is running (models=%s, allowlist=%s)...",
+        ",".join(config.ai_models),
+        "enabled" if config.allowed_chat_ids else "open",
+    )
     app.run_polling()
 
 

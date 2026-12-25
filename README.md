@@ -1,90 +1,82 @@
 # Juli (`pocketflow_bot`)
 
-**Juli** is a friendly, time-aware AI assistant Telegram bot built with [PocketFlow](https://github.com/The-Pocket/PocketFlow), powered by the OpenAI-compatible [OpenRouter API](https://openrouter.ai/api/v1), with persistent SQLite memory and live weather updates via [Open-Meteo](https://open-meteo.com/) (free, no API key required).
+**Juli** is a smart, friendly, time-aware multi-tool AI assistant on Telegram built with [PocketFlow](https://github.com/The-Pocket/PocketFlow), powered by the OpenAI-compatible [OpenRouter API](https://openrouter.ai/api/v1), with persistent SQLite memory, zero-extra-key tools, webhook automations, and silent background interest monitoring.
 
-## Role & Features
+## Key Capabilities
 
-- **Time-aware conversations**: Juli always knows your local time and naturally checks in on you:
-  - **Morning** — reminds/checks about **breakfast**
-  - **Afternoon** — confirms whether you've had **lunch**
-  - **Evening** — asks about your day and **dinner**
-  - **Night** — checks on **dinner** and gently reminds you to **go to bed / sleep**
-- **Scheduled weather greetings**: Messages you in the morning (`08:00`), afternoon (`13:00`), evening (`18:00`), and night (`22:00`) in your timezone (default `Asia/Kolkata`) with live weather.
-- **Persistent memory**: Stores chat history and greeting preferences per chat in SQLite.
-- **Modular PocketFlow architecture**:
-  - Chat flow: `LoadHistoryNode >> CallLLMNode >> SaveReplyNode`
-  - Greeting flow: `FetchWeatherNode >> GenerateGreetingNode` (with built-in fallback if the LLM is rate-limited)
+- **Friendly & Time-Aware**: Warm emoji-friendly assistant that uses `IST` (never `Asia/Kolkata`), checks in on **breakfast**, **lunch**, **dinner**, and **sleep**, and sends scheduled greetings with live weather.
+- **PocketFlow Multi-Tool Agent Loop**: Hybrid ReAct JSON loop (`PrepareAgentNode -> ThinkNode <-> ExecuteToolNode -> SaveAgentReplyNode`) supporting up to **5 tool steps**, live Telegram status updates, lenient JSON repair retries, and `AI_MODELS` fallback on `429` rate limits.
+- **Zero-Extra-Key Tool Suite (`juli/tools/`)**:
+  - **Web search & reader**: DuckDuckGo (`ddgs`) + SSRF-safe HTML/plain-text webpage reader (capped at 6,000 chars)
+  - **Weather & time**: Open-Meteo current weather, 3-day forecast (high/low, rain probability), UV index, US AQI/PM2.5, and local time lookup
+  - **News & stocks**: Google News RSS + `yfinance` for Indian (`.NS` / `.BO`) and global tickers
+  - **Personal memory**: SQLite notes, to-dos, and long-term **facts** (survive `/clear`, viewable via `/memory`)
+  - **Reminders & cron scheduler**: One-time, `daily`, `weekdays`, `weekly`, and full **5-field cron expressions** (`IST`) — both plain reminders and scheduled AI/tool tasks
+  - **External apps via webhooks**: Named n8n / Make / Zapier actions (`post_tweet`, `send_whatsapp`, `send_email`, etc.) configured in gitignored `webhooks.json` (template: `webhooks.example.json`) with `${ENV_VAR}` placeholders
+- **Silent Interest & Personality Monitoring**:
+  - Completely behind the scenes (no Q&A, no `/profile` command — manage anytime by chatting with Juli)
+  - Background batch analyzer runs after every **5 new messages** or idle gap (never slows down live replies), capturing every topic, interest, place, or event mentioned even once, plus subtle personality traits
+  - **24/7 Proactive Watcher**: checks every **3 hours** (configurable) for fresh matching news/events, deduplicates via SQLite `seen_alerts`, and caps at **3 fresh alerts per cycle**
+- **Safety & Hygiene**:
+  - Inline Telegram confirmation buttons (`✅ Confirm` / `❌ Cancel`, 10-min expiry) before deletes and **all** external webhook actions
+  - Optional `ALLOWED_CHAT_IDS` allowlist for personal tools, webhooks, and monitoring
+  - `httpx` / `httpcore` loggers raised to `WARNING` so Telegram bot tokens are never written to logs
 
 ## Project Structure
 
 ```text
-run.py               # Entry point (wires config, memory, LLM, handlers, scheduler)
+run.py                    # Entry point & command/callback wiring
+webhooks.example.json     # Template for n8n/Make/Zapier webhook actions
 juli/
-  config.py          # Environment configuration & BotConfig dataclass
-  time_utils.py      # Timezone helpers, period detection, meal/sleep care prompts
-  memory.py          # SQLite conversation history & subscriber preferences
-  weather.py         # Open-Meteo live weather fetcher
-  llm.py             # OpenAI-compatible OpenRouter client wrapper
-  flows.py           # PocketFlow chat and greeting pipelines
-  handlers.py        # Telegram command & message handlers
-  scheduler.py       # Background scheduler for daily weather greetings
+  config.py               # Environment config & BotConfig
+  time_utils.py           # IST formatting, care prompts, recurring/cron math
+  memory.py               # SQLite store (chats, notes, todos, facts, reminders, interests, confirmations)
+  llm.py                  # OpenRouter client with AI_MODELS fallback & 429 backoff
+  flows.py                # PocketFlow agent loop, greeting flow & silent analyzer flow
+  monitor.py              # Silent interest analysis & 24/7 deduplicated proactive alerts
+  handlers.py             # Telegram commands, inline confirmations & live status updates
+  scheduler.py            # Background loop for greetings, reminders/cron, idle analysis & alerts
+  tools/
+    registry.py           # ToolSpec, ToolContext, ToolRegistry
+    web.py                # DuckDuckGo search & SSRF-safe webpage reader
+    weather.py            # Open-Meteo current + forecast + UV + AQI & local time
+    news_stocks.py        # Google News RSS & yfinance stock quotes
+    personal.py           # Notes, to-dos & long-term facts
+    reminders.py          # One-time, recurring & cron reminders/AI tasks
+    interests.py          # Conversational control over silently tracked interests
+    webhooks.py           # Named n8n/Make/Zapier external app triggers
 tests/
-  test_bot.py        # Unit tests
+  test_bot.py             # Unit tests
 ```
 
 ## Setup
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/sthivar9/pocketflow_bot.git
-   cd pocketflow_bot
-   ```
-
-2. Create and activate a virtual environment:
-   ```bash
-   python -m venv .venv
-   source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-   ```
-
-3. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-4. Copy `.env.example` to `.env` and fill in your keys:
-   ```bash
-   cp .env.example .env
-   ```
-   Required:
-   - `BOT_TOKEN` — Telegram bot token from [@BotFather](https://t.me/BotFather)
-   - `AI_API_KEY` — API key for `https://openrouter.ai/api/v1`
-
-   Optional:
-   - `AI_BASE_URL` — Defaults to `https://openrouter.ai/api/v1`
-   - `AI_MODEL` — Defaults to `openrouter/free`
-   - `WEATHER_CITY` — Default city for weather greetings (default: `New Delhi`)
-   - `USER_TIMEZONE` — IANA timezone for greetings & time awareness (default: `Asia/Kolkata`)
-   - `GREETING_CHAT_ID` — Optional chat ID to auto-subscribe on startup
-   - `MORNING_TIME`, `AFTERNOON_TIME`, `EVENING_TIME`, `NIGHT_TIME` — 24-hour `HH:MM` schedule
-   - `MAX_HISTORY_MESSAGES` — Past messages sent as context (default: `20`)
-   - `SYSTEM_PROMPT` — Customize Juli's personality
-   - `DB_PATH` — Path to SQLite database (default: `data/conversations.db`)
-
-5. Run Juli:
-   ```bash
-   python run.py
-   ```
+```bash
+git clone https://github.com/sthivar9/pocketflow_bot.git
+cd pocketflow_bot
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+# Optional: configure external apps (Twitter/X, WhatsApp, email via n8n/Make/Zapier)
+cp webhooks.example.json webhooks.json
+python run.py
+```
 
 ## Telegram Commands
 
-- `/start` — Meet Juli and enable daily weather greetings
-- `/greet` — Trigger a time-aware greeting with live weather right now
-- `/weather [city]` — Check current weather for your saved city (or another city)
-- `/setcity <city>` — Change your default city for weather greetings
-- `/greetings on|off` — Enable or pause scheduled greetings
-- `/clear` — Clear saved conversation history for this chat
+- `/start` — Meet Juli & enable daily weather greetings
+- `/greet` — Trigger a time-aware greeting with weather right now
+- `/weather [city]` — Current weather, 3-day forecast, UV & air quality
+- `/setcity <city>` — Change your default city
+- `/greetings on|off` — Enable or pause daily greetings
+- `/memory [delete <id>]` — View or remove saved long-term facts
+- `/notes` — List saved notes
+- `/todos` — List active to-dos
+- `/reminders` — List reminders & scheduled cron tasks
+- `/hooks` — List configured external app webhook actions
+- `/clear` — Clear chat history (saved long-term facts remain)
 - `/help` — Show available commands
-- Any text message — Chat directly with Juli (she adapts to your local time!)
 
 ## Running Tests
 

@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import logging
 import os
-from openai import OpenAI
+import time
+from typing import Callable, Sequence
+
+from openai import OpenAI, RateLimitError
 
 from juli.config import DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT
+
+logger = logging.getLogger(__name__)
 
 
 def create_client(
@@ -14,7 +20,7 @@ def create_client(
     if not key:
         raise ValueError("AI_API_KEY environment variable is not set")
     url = base_url or os.getenv("AI_BASE_URL") or DEFAULT_BASE_URL
-    return OpenAI(api_key=key, base_url=url)
+    return OpenAI(api_key=key, base_url=url, max_retries=0, timeout=45.0)
 
 
 def generate_reply(
@@ -22,20 +28,67 @@ def generate_reply(
     *,
     client: OpenAI | None = None,
     model: str | None = None,
+    models: Sequence[str] | None = None,
     system_prompt: str | None = None,
+    max_retries_per_model: int = 2,
+    retry_delay_seconds: float = 1.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str:
-    """Send conversation messages to the OpenAI-compatible OpenRouter API endpoint."""
+    """Send conversation messages to the OpenRouter API with model fallback & 429 backoff."""
     active_client = client or create_client()
-    active_model = model or os.getenv("AI_MODEL") or DEFAULT_MODEL
     active_prompt = system_prompt or os.getenv("SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT
 
-    full_messages = [{"role": "system", "content": active_prompt}, *messages]
-    response = active_client.chat.completions.create(
-        model=active_model,
-        messages=full_messages,
-    )
+    if models:
+        candidate_models = tuple(dict.fromkeys(m for m in models if m))
+    elif model:
+        candidate_models = (model,)
+    else:
+        raw_models = os.getenv("AI_MODELS", "").strip()
+        if raw_models:
+            candidate_models = tuple(dict.fromkeys(m.strip() for m in raw_models.split(",") if m.strip()))
+        else:
+            candidate_models = (os.getenv("AI_MODEL") or DEFAULT_MODEL,)
 
-    content = response.choices[0].message.content if response.choices else None
-    if not content or not content.strip():
-        raise ValueError("LLM returned an empty response")
-    return content.strip()
+    full_messages = [{"role": "system", "content": active_prompt}, *messages]
+    last_error: Exception | None = None
+
+    for candidate in candidate_models:
+        attempts = max(1, max_retries_per_model)
+        for attempt in range(attempts):
+            try:
+                response = active_client.chat.completions.create(
+                    model=candidate,
+                    messages=full_messages,
+                )
+                content = response.choices[0].message.content if response.choices else None
+                if not content or not content.strip():
+                    raise ValueError(f"LLM model {candidate!r} returned an empty response")
+                return content.strip()
+            except RateLimitError as exc:
+                last_error = exc
+                logger.warning(
+                    "Rate limited by model=%s (attempt %d/%d)",
+                    candidate,
+                    attempt + 1,
+                    attempts,
+                )
+                if attempt + 1 < attempts:
+                    sleep_fn(retry_delay_seconds * (2 ** attempt))
+            except ValueError as exc:
+                last_error = exc
+                logger.warning("Empty/invalid response from model=%s: %s", candidate, exc)
+                if attempt + 1 < attempts:
+                    sleep_fn(retry_delay_seconds)
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "Model=%s failed (%s: %s); trying fallback if available",
+                    candidate,
+                    type(exc).__name__,
+                    exc,
+                )
+                break
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("No LLM models configured")

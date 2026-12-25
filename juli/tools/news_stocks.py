@@ -1,0 +1,164 @@
+from __future__ import annotations
+
+import xml.etree.ElementTree as ET
+from urllib.parse import quote_plus
+
+import httpx
+import yfinance as yf
+
+from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
+
+GOOGLE_NEWS_RSS_URL = "https://news.google.com/rss/search"
+
+
+def search_news(
+    query: str,
+    *,
+    max_results: int = 5,
+    client: httpx.Client | None = None,
+    timeout: float = 10.0,
+) -> list[dict[str, str]]:
+    """Fetch latest news headlines via Google News RSS (free, zero API key)."""
+    clean_query = query.strip()
+    if not clean_query:
+        raise ValueError("News query cannot be empty")
+
+    owns_client = client is None
+    active_client = client or httpx.Client(
+        timeout=timeout,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; JuliBot/1.0)"},
+    )
+    try:
+        url = f"{GOOGLE_NEWS_RSS_URL}?q={quote_plus(clean_query)}&hl=en-IN&gl=IN&ceid=IN:en"
+        resp = active_client.get(url)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+        items: list[dict[str, str]] = []
+        for elem in root.findall("./channel/item")[: max(1, min(max_results, 10))]:
+            title = (elem.findtext("title") or "").strip()
+            link = (elem.findtext("link") or "").strip()
+            pub_date = (elem.findtext("pubDate") or "").strip()
+            source_elem = elem.find("source")
+            source = (source_elem.text or "").strip() if source_elem is not None else ""
+            if title:
+                items.append(
+                    {
+                        "title": title,
+                        "url": link,
+                        "pub_date": pub_date,
+                        "source": source,
+                    }
+                )
+        return items
+    finally:
+        if owns_client:
+            active_client.close()
+
+
+def _resolve_ticker_candidates(symbol: str) -> list[str]:
+    clean = symbol.strip().upper()
+    if not clean:
+        raise ValueError("Stock symbol cannot be empty")
+    if "." in clean or clean.startswith("^"):
+        return [clean]
+    # Try exact global ticker and NSE (.NS) / BSE (.BO) for Indian stocks.
+    return [f"{clean}.NS", clean, f"{clean}.BO"]
+
+
+def get_stock_price(
+    symbol: str,
+    *,
+    ticker_factory=yf.Ticker,
+) -> dict[str, str | float]:
+    """Fetch latest stock quote & day change via yfinance (supports NSE .NS, BSE .BO, global)."""
+    candidates = _resolve_ticker_candidates(symbol)
+    last_error: Exception | None = None
+
+    for candidate in candidates:
+        try:
+            ticker = ticker_factory(candidate)
+            hist = ticker.history(period="5d")
+            if hist is None or hist.empty:
+                continue
+            closes = hist["Close"].dropna()
+            if closes.empty:
+                continue
+            latest = float(closes.iloc[-1])
+            prev = float(closes.iloc[-2]) if len(closes) >= 2 else latest
+            change = latest - prev
+            change_pct = (change / prev * 100.0) if prev else 0.0
+            day_high = float(hist["High"].iloc[-1]) if "High" in hist else latest
+            day_low = float(hist["Low"].iloc[-1]) if "Low" in hist else latest
+            currency = "INR" if candidate.endswith((".NS", ".BO")) else "USD"
+            try:
+                fast_info = getattr(ticker, "fast_info", None)
+                if fast_info and fast_info.get("currency"):
+                    currency = str(fast_info["currency"])
+            except Exception:
+                pass
+            return {
+                "symbol": candidate,
+                "currency": currency,
+                "price": round(latest, 2),
+                "change": round(change, 2),
+                "change_pct": round(change_pct, 2),
+                "day_high": round(day_high, 2),
+                "day_low": round(day_low, 2),
+            }
+        except Exception as exc:
+            last_error = exc
+
+    if last_error:
+        raise ValueError(f"Could not fetch stock data for {symbol!r}: {last_error}")
+    raise ValueError(f"No stock data found for {symbol!r}. Try appending .NS (NSE) or .BO (BSE).")
+
+
+def _handle_get_news(_ctx: ToolContext, args: dict) -> ToolResult:
+    query = str(args.get("query") or "India top news").strip()
+    max_results = int(args.get("max_results") or 5)
+    items = search_news(query, max_results=max_results)
+    if not items:
+        return ToolResult(ok=True, output=f"No recent news found for '{query}'.")
+    lines = []
+    for idx, item in enumerate(items, start=1):
+        meta = " | ".join(p for p in [item["source"], item["pub_date"]] if p)
+        lines.append(f"{idx}. {item['title']}\n   {meta}\n   {item['url']}")
+    return ToolResult(ok=True, output="\n".join(lines))
+
+
+def _handle_get_stock(_ctx: ToolContext, args: dict) -> ToolResult:
+    symbol = str(args.get("symbol") or "").strip()
+    if not symbol:
+        return ToolResult(ok=False, output="Missing required parameter 'symbol'.")
+    quote = get_stock_price(symbol)
+    sign = "+" if float(quote["change"]) >= 0 else ""
+    cur_sym = "₹" if quote["currency"] == "INR" else f"{quote['currency']} "
+    return ToolResult(
+        ok=True,
+        output=(
+            f"{quote['symbol']}: {cur_sym}{quote['price']:.2f} "
+            f"({sign}{quote['change']:.2f}, {sign}{quote['change_pct']:.2f}%) | "
+            f"Day range: {cur_sym}{quote['day_low']:.2f}–{cur_sym}{quote['day_high']:.2f}"
+        ),
+    )
+
+
+def register_news_stock_tools(registry: ToolRegistry) -> None:
+    registry.register(
+        ToolSpec(
+            name="get_latest_news",
+            description="Fetch latest news headlines for any topic, company, city, or event using Google News RSS.",
+            parameters={"query": "string (required)", "max_results": "int (optional, default 5)"},
+            handler=_handle_get_news,
+            status_label="📰 Fetching latest news...",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="get_stock_price",
+            description="Get latest stock price and daily change for Indian stocks (NSE .NS / BSE .BO) or global tickers.",
+            parameters={"symbol": "string (required, e.g. RELIANCE, TCS.NS, AAPL)"},
+            handler=_handle_get_stock,
+            status_label="📈 Checking stock price...",
+        )
+    )

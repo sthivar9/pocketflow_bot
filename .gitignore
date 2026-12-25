@@ -26,9 +26,10 @@ venv/
 ENV/
 env/
 
-# Environment variables
+# Environment variables & private secrets
 .env
-config.py
+/config.py
+webhooks.json
 
 # Local SQLite database
 data/
