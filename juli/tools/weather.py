@@ -4,6 +4,7 @@ import httpx
 
 from juli.time_utils import format_timezone_label, get_local_now
 from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
+from juli.tools.security import make_http_timeout
 
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -72,7 +73,7 @@ def fetch_weather(
     client: httpx.Client | None = None,
     include_forecast: bool = True,
     forecast_days: int = 3,
-    timeout: float = 10.0,
+    timeout: httpx.Timeout | float | None = None,
 ) -> str:
     """Fetch current weather, multi-day forecast, UV, and air quality via Open-Meteo."""
     clean_city = city.strip()
@@ -80,7 +81,8 @@ def fetch_weather(
         raise ValueError("City name cannot be empty")
 
     owns_client = client is None
-    active_client = client or httpx.Client(timeout=timeout)
+    active_timeout = timeout if timeout is not None else make_http_timeout(connect=5.0, read=10.0)
+    active_client = client or httpx.Client(timeout=active_timeout)
 
     try:
         geo_resp = active_client.get(

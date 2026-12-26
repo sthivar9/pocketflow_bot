@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
@@ -13,6 +16,7 @@ from juli.config import BotConfig
 from juli.flows import run_agent_flow, run_greeting_flow
 from juli.memory import ConversationMemory
 from juli.monitor import analyze_chat_silently
+from juli.stats import BotStats
 from juli.time_utils import format_timezone_label, format_utc_for_display, get_current_period, get_local_now
 from juli.tools.registry import ToolContext, ToolRegistry
 from juli.tools.weather import fetch_weather
@@ -41,6 +45,18 @@ def split_message(text: str, max_length: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> l
     if remaining:
         chunks.append(remaining)
     return chunks
+
+
+def _format_uptime(seconds: int) -> str:
+    return str(timedelta(seconds=max(0, seconds)))
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.2f} MB"
 
 
 def _confirmation_keyboard(token: str) -> InlineKeyboardMarkup:
@@ -96,12 +112,16 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/greet - Send a greeting with live weather right now\n"
         "/weather [city] - Weather, 3-day forecast, UV & air quality\n"
         "/setcity <city> - Set your default city for weather & chat\n"
+        "/settz <timezone> - Set your timezone (default: IST)\n"
         "/greetings on|off - Turn scheduled greetings on or off\n"
         "/memory [delete <id>] - View or remove saved long-term facts\n"
         "/notes - View saved notes\n"
         "/todos - View active to-do items\n"
         "/reminders - View reminders & scheduled cron tasks\n"
         "/hooks - List configured external app webhooks\n"
+        "/privacy on|off|reset - Pause, resume, or wipe inferred profile data\n"
+        "/export - Download your memory & settings as JSON\n"
+        "/status - System health, models, DB size & scheduler status\n"
         "/clear - Clear chat history (long-term facts stay saved)\n"
         "/help - Show this help message\n\n"
         "Or just talk naturally — I can use multiple tools for you! 💬✨"
@@ -131,6 +151,31 @@ async def setcity_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
 
+async def settz_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
+        return
+    tz_input = " ".join(context.args).strip() if context.args else ""
+    if not tz_input:
+        await update.message.reply_text(
+            "Please provide an IANA timezone or 'IST', e.g. /settz IST or /settz America/New_York 🕒"
+        )
+        return
+
+    normalized = "Asia/Kolkata" if tz_input.upper() == "IST" else tz_input
+    try:
+        ZoneInfo(normalized)
+    except Exception:
+        await update.message.reply_text(
+            f"Sorry, '{tz_input}' doesn't look like a valid timezone. Try IST, Asia/Kolkata, UTC, or Europe/London. 😅"
+        )
+        return
+
+    memory: ConversationMemory = context.bot_data["memory"]
+    sub = await asyncio.to_thread(memory.upsert_subscriber, update.effective_chat.id, timezone=normalized)
+    label = format_timezone_label(sub["timezone"])
+    await update.message.reply_text(f"Timezone updated to {label}! 🕒😊")
+
+
 async def greetings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_chat:
         return
@@ -151,6 +196,117 @@ async def greetings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             f"Scheduled greetings are currently {status}.\n"
             "Use /greetings on or /greetings off to change it! 😊"
         )
+
+
+async def privacy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    chat_id = update.effective_chat.id
+    if not config.is_chat_allowed(chat_id):
+        await update.message.reply_text("Privacy controls are restricted to allowlisted chats. 🔒")
+        return
+
+    memory: ConversationMemory = context.bot_data["memory"]
+    choice = context.args[0].strip().lower() if context.args else ""
+
+    if choice == "on":
+        await asyncio.to_thread(memory.set_monitoring_enabled, chat_id, True)
+        await update.message.reply_text("Silent interest & alert monitoring is now ON. 😊")
+    elif choice == "off":
+        await asyncio.to_thread(memory.set_monitoring_enabled, chat_id, False)
+        await update.message.reply_text(
+            "Silent interest & alert monitoring is now PAUSED. Your existing notes and facts are untouched. 🔒"
+        )
+    elif choice == "reset":
+        counts = await asyncio.to_thread(memory.reset_inferred_profile, chat_id)
+        await update.message.reply_text(
+            "Cleared your inferred profile data! 🧹\n"
+            f"- Interests removed: {counts['interests']}\n"
+            f"- Personality traits removed: {counts['personality_traits']}\n"
+            f"- Seen alerts cleared: {counts['seen_alerts']}\n"
+            f"- Queued alerts cleared: {counts['queued_alerts']}"
+        )
+    else:
+        enabled = await asyncio.to_thread(memory.is_monitoring_enabled, chat_id)
+        state = "ON" if enabled else "PAUSED"
+        await update.message.reply_text(
+            f"Silent interest monitoring is currently {state}.\n"
+            "Use /privacy on, /privacy off, or /privacy reset."
+        )
+
+
+async def export_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    chat_id = update.effective_chat.id
+    if not config.is_chat_allowed(chat_id):
+        await update.message.reply_text("Data export is restricted to allowlisted chats. 🔒")
+        return
+
+    memory: ConversationMemory = context.bot_data["memory"]
+    data = await asyncio.to_thread(memory.export_chat_data, chat_id)
+    payload = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+    buf = io.BytesIO(payload)
+    buf.name = f"juli_export_{chat_id}.json"
+    await update.message.reply_document(
+        document=buf,
+        filename=buf.name,
+        caption="Here's a JSON export of your saved facts, notes, to-dos, reminders, and settings! 📦😊",
+    )
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    chat_id = update.effective_chat.id
+    if not config.is_chat_allowed(chat_id):
+        await update.message.reply_text("Status command is restricted to allowlisted chats. 🔒")
+        return
+
+    memory: ConversationMemory = context.bot_data["memory"]
+    stats: BotStats | None = context.bot_data.get("stats")
+    snap = stats.snapshot() if stats else None
+
+    db_bytes = await asyncio.to_thread(memory.get_db_size_bytes)
+    journal_mode = await asyncio.to_thread(memory.get_journal_mode)
+    schema_ver = await asyncio.to_thread(memory.get_schema_version)
+    reminders = await asyncio.to_thread(memory.list_reminders, chat_id, active_only=True)
+    sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
+    tz_name = sub["timezone"] if sub else config.default_timezone
+    tz_label = format_timezone_label(tz_name)
+
+    lines = [
+        "📊 Juli System Status",
+        f"- Models: {', '.join(config.ai_models)}",
+        f"- DB: {_format_bytes(db_bytes)} (mode={journal_mode}, schema=v{schema_ver})",
+        f"- Quiet hours: {f'{config.quiet_hours_start}–{config.quiet_hours_end} {tz_label}' if config.quiet_hours_enabled else 'OFF (24/7 alerts)'}",
+        f"- Active reminders/tasks: {len(reminders)}",
+    ]
+    if reminders:
+        nxt = format_utc_for_display(reminders[0]["next_run_at"], reminders[0]["timezone"])
+        lines.append(f"- Next scheduled job: {nxt}")
+
+    if snap:
+        lines.append(f"- Uptime: {_format_uptime(snap['uptime_seconds'])}")
+        lines.append(f"- Messages handled: {snap['total_messages']}")
+        lines.append(
+            f"- LLM calls: {snap['llm_calls']} (fallbacks={snap['llm_fallbacks']}, failures={snap['llm_failures']})"
+        )
+        if snap["last_monitor_run"]:
+            last_mon = format_utc_for_display(snap["last_monitor_run"].isoformat(), tz_name)
+            lines.append(f"- Last monitor run: {last_mon} ({snap['last_monitor_alerts']} alert(s))")
+        else:
+            lines.append("- Last monitor run: pending")
+        if snap["last_backup_at"]:
+            last_bak = format_utc_for_display(snap["last_backup_at"].isoformat(), tz_name)
+            lines.append(f"- Last backup: {last_bak}")
+        if snap["last_error"]:
+            lines.append(f"- Last error: {snap['last_error']}")
+
+    await update.message.reply_text("\n".join(lines))
 
 
 async def weather_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -188,7 +344,11 @@ async def greet_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
     city = sub["city"] if sub else config.default_city
     tz_name = sub["timezone"] if sub else config.default_timezone
-    traits = await asyncio.to_thread(memory.list_personality_traits, chat_id) if config.is_chat_allowed(chat_id) else []
+    traits = (
+        await asyncio.to_thread(memory.list_personality_traits, chat_id)
+        if config.is_chat_allowed(chat_id) and await asyncio.to_thread(memory.is_monitoring_enabled, chat_id)
+        else []
+    )
 
     now = get_local_now(tz_name)
     period = get_current_period(now.hour)
@@ -402,6 +562,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     config: BotConfig = context.bot_data["config"]
     registry: ToolRegistry = context.bot_data["registry"]
     llm_fn = context.bot_data["llm_fn"]
+    stats: BotStats | None = context.bot_data.get("stats")
+    if stats:
+        stats.record_message()
+
     sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
     tz_name = sub["timezone"] if sub else config.default_timezone
     city = sub["city"] if sub else config.default_city
@@ -429,8 +593,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             llm_fn=llm_fn,
             on_status=on_status,
         )
-    except Exception:
+    except Exception as exc:
         logger.exception("Failed to generate reply for chat_id=%s", chat_id)
+        if stats:
+            stats.record_error(f"chat={chat_id}: {exc}")
         await _safe_edit_text(
             status_msg,
             "Sorry, I ran into a hiccup trying to reply. 😅 Please try again in a moment!",

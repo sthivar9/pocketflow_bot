@@ -8,6 +8,7 @@ from typing import Callable, Sequence
 from openai import OpenAI, RateLimitError
 
 from juli.config import DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT
+from juli.stats import BotStats
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +31,12 @@ def generate_reply(
     model: str | None = None,
     models: Sequence[str] | None = None,
     system_prompt: str | None = None,
+    stats: BotStats | None = None,
     max_retries_per_model: int = 2,
     retry_delay_seconds: float = 1.5,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str:
-    """Send conversation messages to the OpenRouter API with model fallback & 429 backoff."""
+    """Send conversation messages to OpenRouter API with model fallback, 429 backoff, and stats tracking."""
     active_client = client or create_client()
     active_prompt = system_prompt or os.getenv("SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT
 
@@ -52,7 +54,8 @@ def generate_reply(
     full_messages = [{"role": "system", "content": active_prompt}, *messages]
     last_error: Exception | None = None
 
-    for candidate in candidate_models:
+    for idx, candidate in enumerate(candidate_models):
+        fallback_used = idx > 0
         attempts = max(1, max_retries_per_model)
         for attempt in range(attempts):
             try:
@@ -63,6 +66,8 @@ def generate_reply(
                 content = response.choices[0].message.content if response.choices else None
                 if not content or not content.strip():
                     raise ValueError(f"LLM model {candidate!r} returned an empty response")
+                if stats is not None:
+                    stats.record_llm_call(fallback_used=fallback_used)
                 return content.strip()
             except RateLimitError as exc:
                 last_error = exc
@@ -89,6 +94,12 @@ def generate_reply(
                 )
                 break
 
+    if stats is not None:
+        stats.record_llm_call(
+            fallback_used=len(candidate_models) > 1,
+            failed=True,
+            error=str(last_error) if last_error else "No LLM models configured",
+        )
     if last_error is not None:
         raise last_error
     raise RuntimeError("No LLM models configured")

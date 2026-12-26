@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
 
@@ -30,6 +30,7 @@ class ToolResult:
     output: str
     requires_confirmation: bool = False
     confirmation_summary: str = ""
+    untrusted_source: str = ""
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,7 @@ class ToolSpec:
     requires_confirmation: bool = False
     restricted: bool = False
     allow_in_background: bool = True
+    untrusted_output: bool = False
     summary_fn: Callable[[ToolContext, dict], str] | None = None
 
 

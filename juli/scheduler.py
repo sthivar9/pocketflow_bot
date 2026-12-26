@@ -11,13 +11,17 @@ from juli.flows import run_agent_flow, run_greeting_flow
 from juli.handlers import split_message
 from juli.memory import ConversationMemory
 from juli.monitor import analyze_chat_silently, collect_fresh_alerts_for_chat, format_alert_message
-from juli.time_utils import compute_next_run, get_local_now
+from juli.stats import BotStats
+from juli.time_utils import compute_next_run, get_local_now, is_in_quiet_hours
 from juli.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
 
 
-async def _run_daily_greetings(application: Application, sent_keys: set[tuple[int, str, str]]) -> set[tuple[int, str, str]]:
+async def _run_daily_greetings(
+    application: Application,
+    sent_keys: set[tuple[int, str, str]],
+) -> set[tuple[int, str, str]]:
     memory: ConversationMemory = application.bot_data["memory"]
     config: BotConfig = application.bot_data["config"]
     llm_fn = application.bot_data["llm_fn"]
@@ -40,7 +44,7 @@ async def _run_daily_greetings(application: Application, sent_keys: set[tuple[in
                 try:
                     traits = (
                         await asyncio.to_thread(memory.list_personality_traits, chat_id)
-                        if config.is_chat_allowed(chat_id)
+                        if config.is_chat_allowed(chat_id) and await asyncio.to_thread(memory.is_monitoring_enabled, chat_id)
                         else []
                     )
                     greeting = await asyncio.to_thread(
@@ -72,6 +76,7 @@ async def _run_due_reminders(application: Application) -> None:
     config: BotConfig = application.bot_data["config"]
     registry: ToolRegistry = application.bot_data["registry"]
     llm_fn = application.bot_data["llm_fn"]
+    stats: BotStats | None = application.bot_data.get("stats")
 
     now_utc = datetime.now(timezone.utc)
     due = await asyncio.to_thread(memory.get_due_reminders, now_utc.isoformat())
@@ -97,8 +102,10 @@ async def _run_due_reminders(application: Application) -> None:
                     next_run_at=next_dt.isoformat() if next_dt else None,
                     active=bool(next_dt),
                 )
-            except Exception:
+            except Exception as exc:
                 logger.exception("Failed to advance schedule for reminder #%s; disabling", reminder_id)
+                if stats:
+                    stats.record_error(f"reminder #{reminder_id}: {exc}")
                 await asyncio.to_thread(memory.update_reminder_run, reminder_id, next_run_at=None, active=False)
 
         if not config.is_chat_allowed(chat_id):
@@ -128,8 +135,10 @@ async def _run_due_reminders(application: Application) -> None:
 
             for chunk in split_message(text):
                 await application.bot.send_message(chat_id=chat_id, text=chunk)
-        except Exception:
+        except Exception as exc:
             logger.exception("Failed to execute reminder #%s for chat_id=%s", reminder_id, chat_id)
+            if stats:
+                stats.record_error(f"reminder #{reminder_id}: {exc}")
 
 
 async def _run_idle_analysis(application: Application) -> None:
@@ -144,10 +153,42 @@ async def _run_idle_analysis(application: Application) -> None:
         await asyncio.to_thread(analyze_chat_silently, memory, chat_id, config, llm_fn=llm_fn)
 
 
-async def _run_proactive_monitor(application: Application) -> None:
-    """24/7 check for fresh news/events matching silently monitored interests/places/events."""
+async def _flush_queued_alerts(application: Application) -> int:
+    """Deliver alerts queued during Quiet Hours once the chat exits quiet hours."""
     memory: ConversationMemory = application.bot_data["memory"]
     config: BotConfig = application.bot_data["config"]
+    sent_total = 0
+
+    chats = await asyncio.to_thread(memory.list_chats_with_queued_alerts)
+    for chat_id in chats:
+        if not config.is_chat_allowed(chat_id):
+            continue
+        sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
+        tz_name = sub["timezone"] if sub else config.default_timezone
+        if config.quiet_hours_enabled and is_in_quiet_hours(
+            get_local_now(tz_name),
+            config.quiet_hours_start,
+            config.quiet_hours_end,
+        ):
+            continue
+        queued = await asyncio.to_thread(memory.pop_queued_alerts, chat_id)
+        if not queued:
+            continue
+        text = format_alert_message(queued)
+        for chunk in split_message(text):
+            await application.bot.send_message(chat_id=chat_id, text=chunk)
+        sent_total += len(queued)
+        logger.info("Flushed %d queued quiet-hours alert(s) to chat_id=%s", len(queued), chat_id)
+
+    return sent_total
+
+
+async def _run_proactive_monitor(application: Application) -> None:
+    """Check for fresh news/events matching monitored interests, respecting optional Quiet Hours."""
+    memory: ConversationMemory = application.bot_data["memory"]
+    config: BotConfig = application.bot_data["config"]
+    stats: BotStats | None = application.bot_data.get("stats")
+    total_sent = 0
 
     chats = await asyncio.to_thread(memory.list_chats_with_active_interests)
     for chat_id in chats:
@@ -162,41 +203,97 @@ async def _run_proactive_monitor(application: Application) -> None:
             )
             if not alerts:
                 continue
+
+            sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
+            tz_name = sub["timezone"] if sub else config.default_timezone
+            if config.quiet_hours_enabled and is_in_quiet_hours(
+                get_local_now(tz_name),
+                config.quiet_hours_start,
+                config.quiet_hours_end,
+            ):
+                await asyncio.to_thread(memory.queue_alerts, chat_id, alerts)
+                logger.info(
+                    "Queued %d alert(s) for chat_id=%s during quiet hours (%s–%s)",
+                    len(alerts),
+                    chat_id,
+                    config.quiet_hours_start,
+                    config.quiet_hours_end,
+                )
+                continue
+
             text = format_alert_message(alerts)
             for chunk in split_message(text):
                 await application.bot.send_message(chat_id=chat_id, text=chunk)
+            total_sent += len(alerts)
             logger.info("Sent %d proactive alert(s) to chat_id=%s", len(alerts), chat_id)
-        except Exception:
+        except Exception as exc:
             logger.exception("Proactive monitor failed for chat_id=%s", chat_id)
+            if stats:
+                stats.record_error(f"monitor chat={chat_id}: {exc}")
+
+    if stats:
+        stats.record_monitor_run(total_sent)
+
+
+async def _run_database_backup(application: Application) -> None:
+    memory: ConversationMemory = application.bot_data["memory"]
+    config: BotConfig = application.bot_data["config"]
+    stats: BotStats | None = application.bot_data.get("stats")
+    try:
+        dest = await asyncio.to_thread(memory.backup_database, keep=config.backup_keep_count)
+        logger.info("Created SQLite online backup: %s", dest)
+        if stats:
+            stats.record_backup(str(dest))
+    except Exception as exc:
+        logger.exception("SQLite backup failed")
+        if stats:
+            stats.record_error(f"backup: {exc}")
 
 
 async def scheduler_loop(application: Application) -> None:
-    """Unified background loop for greetings, reminders/cron tasks, silent analysis, and 24/7 monitoring."""
+    """Unified background loop for greetings, reminders/cron, analysis, alerts, and daily backups."""
     config: BotConfig = application.bot_data["config"]
     sent_keys: set[tuple[int, str, str]] = set()
-    last_monitor_run = datetime.now(timezone.utc)
+    now_init = datetime.now(timezone.utc)
+    last_monitor_run = now_init
+    last_backup_run = now_init
     monitor_interval_seconds = config.monitor_interval_hours * 3600.0
+    backup_interval_seconds = config.backup_interval_hours * 3600.0
+
+    # Take an initial safety snapshot on boot so backups always exist even on short-lived runs.
+    await _run_database_backup(application)
 
     logger.info(
-        "Juli scheduler started (greetings=%s, monitor_every=%sh, 24/7 alerts enabled)",
+        "Juli scheduler started (greetings=%s, monitor_every=%sh, quiet_hours=%s, backup_every=%sh)",
         config.schedule,
         config.monitor_interval_hours,
+        f"{config.quiet_hours_start}-{config.quiet_hours_end}" if config.quiet_hours_enabled else "off",
+        config.backup_interval_hours,
     )
     while True:
         try:
             sent_keys = await _run_daily_greetings(application, sent_keys)
             await _run_due_reminders(application)
             await _run_idle_analysis(application)
+            if config.quiet_hours_enabled:
+                await _flush_queued_alerts(application)
 
             now_utc = datetime.now(timezone.utc)
             if (now_utc - last_monitor_run).total_seconds() >= monitor_interval_seconds:
                 last_monitor_run = now_utc
                 await _run_proactive_monitor(application)
+
+            if (now_utc - last_backup_run).total_seconds() >= backup_interval_seconds:
+                last_backup_run = now_utc
+                await _run_database_backup(application)
         except asyncio.CancelledError:
             logger.info("Juli scheduler stopped")
             raise
-        except Exception:
+        except Exception as exc:
             logger.exception("Unexpected error in Juli scheduler")
+            stats: BotStats | None = application.bot_data.get("stats")
+            if stats:
+                stats.record_error(f"scheduler: {exc}")
 
         await asyncio.sleep(30)
 
@@ -213,3 +310,19 @@ async def post_shutdown(application: Application) -> None:
             await task
         except asyncio.CancelledError:
             pass
+
+    llm_client = application.bot_data.get("llm_client")
+    if llm_client is not None:
+        try:
+            llm_client.close()
+            logger.info("Closed LLM HTTP client")
+        except Exception:
+            logger.debug("Error closing LLM client", exc_info=True)
+
+    memory: ConversationMemory | None = application.bot_data.get("memory")
+    if memory is not None:
+        try:
+            await asyncio.to_thread(memory.checkpoint)
+            logger.info("SQLite WAL checkpoint completed")
+        except Exception:
+            logger.debug("Error checkpointing SQLite WAL", exc_info=True)

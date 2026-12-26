@@ -7,6 +7,7 @@ import httpx
 import yfinance as yf
 
 from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
+from juli.tools.security import make_http_timeout, wrap_untrusted_content
 
 GOOGLE_NEWS_RSS_URL = "https://news.google.com/rss/search"
 
@@ -16,7 +17,7 @@ def search_news(
     *,
     max_results: int = 5,
     client: httpx.Client | None = None,
-    timeout: float = 10.0,
+    timeout: httpx.Timeout | float | None = None,
 ) -> list[dict[str, str]]:
     """Fetch latest news headlines via Google News RSS (free, zero API key)."""
     clean_query = query.strip()
@@ -24,8 +25,9 @@ def search_news(
         raise ValueError("News query cannot be empty")
 
     owns_client = client is None
+    active_timeout = timeout if timeout is not None else make_http_timeout(connect=5.0, read=10.0)
     active_client = client or httpx.Client(
-        timeout=timeout,
+        timeout=active_timeout,
         headers={"User-Agent": "Mozilla/5.0 (compatible; JuliBot/1.0)"},
     )
     try:
@@ -61,7 +63,6 @@ def _resolve_ticker_candidates(symbol: str) -> list[str]:
         raise ValueError("Stock symbol cannot be empty")
     if "." in clean or clean.startswith("^"):
         return [clean]
-    # Try exact global ticker and NSE (.NS) / BSE (.BO) for Indian stocks.
     return [f"{clean}.NS", clean, f"{clean}.BO"]
 
 
@@ -77,7 +78,7 @@ def get_stock_price(
     for candidate in candidates:
         try:
             ticker = ticker_factory(candidate)
-            hist = ticker.history(period="5d")
+            hist = ticker.history(period="5d", timeout=10)
             if hist is None or hist.empty:
                 continue
             closes = hist["Close"].dropna()
@@ -105,6 +106,34 @@ def get_stock_price(
                 "day_high": round(day_high, 2),
                 "day_low": round(day_low, 2),
             }
+        except TypeError:
+            # Handle custom test doubles whose history() doesn't accept timeout kwarg.
+            try:
+                ticker = ticker_factory(candidate)
+                hist = ticker.history(period="5d")
+                if hist is None or hist.empty:
+                    continue
+                closes = hist["Close"].dropna()
+                if closes.empty:
+                    continue
+                latest = float(closes.iloc[-1])
+                prev = float(closes.iloc[-2]) if len(closes) >= 2 else latest
+                change = latest - prev
+                change_pct = (change / prev * 100.0) if prev else 0.0
+                day_high = float(hist["High"].iloc[-1]) if "High" in hist else latest
+                day_low = float(hist["Low"].iloc[-1]) if "Low" in hist else latest
+                currency = "INR" if candidate.endswith((".NS", ".BO")) else "USD"
+                return {
+                    "symbol": candidate,
+                    "currency": currency,
+                    "price": round(latest, 2),
+                    "change": round(change, 2),
+                    "change_pct": round(change_pct, 2),
+                    "day_high": round(day_high, 2),
+                    "day_low": round(day_low, 2),
+                }
+            except Exception as exc:
+                last_error = exc
         except Exception as exc:
             last_error = exc
 
@@ -116,21 +145,31 @@ def get_stock_price(
 def _handle_get_news(_ctx: ToolContext, args: dict) -> ToolResult:
     query = str(args.get("query") or "India top news").strip()
     max_results = int(args.get("max_results") or 5)
-    items = search_news(query, max_results=max_results)
+    try:
+        items = search_news(query, max_results=max_results)
+    except Exception as exc:
+        return ToolResult(ok=False, output=f"News fetch timed out or failed: {exc}")
     if not items:
         return ToolResult(ok=True, output=f"No recent news found for '{query}'.")
     lines = []
     for idx, item in enumerate(items, start=1):
         meta = " | ".join(p for p in [item["source"], item["pub_date"]] if p)
         lines.append(f"{idx}. {item['title']}\n   {meta}\n   {item['url']}")
-    return ToolResult(ok=True, output="\n".join(lines))
+    return ToolResult(
+        ok=True,
+        output=wrap_untrusted_content("google_news_rss", "\n".join(lines)),
+        untrusted_source="google_news_rss",
+    )
 
 
 def _handle_get_stock(_ctx: ToolContext, args: dict) -> ToolResult:
     symbol = str(args.get("symbol") or "").strip()
     if not symbol:
         return ToolResult(ok=False, output="Missing required parameter 'symbol'.")
-    quote = get_stock_price(symbol)
+    try:
+        quote = get_stock_price(symbol)
+    except Exception as exc:
+        return ToolResult(ok=False, output=f"Stock lookup failed: {exc}")
     sign = "+" if float(quote["change"]) >= 0 else ""
     cur_sym = "₹" if quote["currency"] == "INR" else f"{quote['currency']} "
     return ToolResult(
@@ -151,6 +190,7 @@ def register_news_stock_tools(registry: ToolRegistry) -> None:
             parameters={"query": "string (required)", "max_results": "int (optional, default 5)"},
             handler=_handle_get_news,
             status_label="📰 Fetching latest news...",
+            untrusted_output=True,
         )
     )
     registry.register(

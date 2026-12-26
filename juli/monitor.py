@@ -53,6 +53,8 @@ def analyze_chat_silently(
 ) -> dict | None:
     if not config.is_chat_allowed(chat_id):
         return None
+    if not memory.is_monitoring_enabled(chat_id):
+        return None
     if not force and not should_analyze_chat(
         memory,
         chat_id,
@@ -85,6 +87,8 @@ def collect_fresh_alerts_for_chat(
     web_fn: WebSearchFn = web_search,
 ) -> list[dict[str, str]]:
     """Find up to max_alerts unseen news/event updates matching active monitored items."""
+    if not memory.is_monitoring_enabled(chat_id):
+        return []
     interests = memory.list_interests(chat_id, active_only=True)
     if not interests:
         return []

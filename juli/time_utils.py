@@ -221,3 +221,19 @@ def format_utc_for_display(utc_iso: str, tz_name: str = DEFAULT_TIMEZONE) -> str
     local_dt = dt.astimezone(get_zone(tz_name))
     tz_label = format_timezone_label(tz_name)
     return f"{local_dt.strftime('%Y-%m-%d %I:%M %p')} {tz_label}"
+
+
+def is_in_quiet_hours(now_local: datetime, start_hhmm: str, end_hhmm: str) -> bool:
+    """Return True if now_local falls within [start_hhmm, end_hhmm), supporting overnight wrap."""
+    sh, sm = _parse_hhmm(start_hhmm)
+    eh, em = _parse_hhmm(end_hhmm)
+    current_minutes = now_local.hour * 60 + now_local.minute
+    start_minutes = sh * 60 + sm
+    end_minutes = eh * 60 + em
+
+    if start_minutes == end_minutes:
+        return False
+    if start_minutes < end_minutes:
+        return start_minutes <= current_minutes < end_minutes
+    # Overnight window (e.g. 23:00 -> 07:00)
+    return current_minutes >= start_minutes or current_minutes < end_minutes

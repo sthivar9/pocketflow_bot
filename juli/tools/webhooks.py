@@ -9,6 +9,7 @@ import httpx
 
 from juli.config import BotConfig
 from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
+from juli.tools.security import make_http_timeout
 from juli.tools.web import is_safe_url
 
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -72,7 +73,7 @@ def trigger_webhook(
     config_path: str | Path | None = None,
     allow_local: bool = False,
     client: httpx.Client | None = None,
-    timeout: float = 15.0,
+    timeout: httpx.Timeout | float | None = None,
 ) -> str:
     actions = load_webhooks_config(config_path)
     spec = actions.get(action_name)
@@ -97,7 +98,8 @@ def trigger_webhook(
 
     method = str(spec.get("method") or "POST").upper()
     owns_client = client is None
-    active_client = client or httpx.Client(timeout=timeout)
+    active_timeout = timeout if timeout is not None else make_http_timeout(connect=5.0, read=12.0)
+    active_client = client or httpx.Client(timeout=active_timeout)
     try:
         resp = active_client.request(method, url, json=payload, headers=headers)
         resp.raise_for_status()

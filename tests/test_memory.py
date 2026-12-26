@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+from juli.memory import CURRENT_SCHEMA_VERSION, ConversationMemory
+
+
+class ConversationMemoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmpdir.name) / "test.db"
+        self.memory = ConversationMemory(db_path=self.db_path)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_wal_mode_and_schema_version(self) -> None:
+        self.assertEqual(self.memory.get_journal_mode().lower(), "wal")
+        self.assertEqual(self.memory.get_schema_version(), CURRENT_SCHEMA_VERSION)
+        self.assertGreater(self.memory.get_db_size_bytes(), 0)
+
+    def test_migration_from_v1_adds_monitoring_and_queued_alerts(self) -> None:
+        v1_path = Path(self.tmpdir.name) / "v1.db"
+        conn = sqlite3.connect(v1_path)
+        conn.executescript(
+            """
+            CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+            CREATE TABLE subscribers (chat_id INTEGER PRIMARY KEY, city TEXT NOT NULL DEFAULT 'New Delhi', timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+            CREATE TABLE analysis_state (chat_id INTEGER PRIMARY KEY, last_analyzed_msg_id INTEGER NOT NULL DEFAULT 0, last_analyzed_at TEXT);
+            CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+            CREATE TABLE todos (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, task TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), completed_at TEXT);
+            CREATE TABLE facts (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(chat_id, key));
+            CREATE TABLE reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'plain', message TEXT NOT NULL, schedule_type TEXT NOT NULL, schedule_value TEXT NOT NULL, timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata', next_run_at TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, last_run_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+            CREATE TABLE interests (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, category TEXT NOT NULL DEFAULT 'interest', name TEXT NOT NULL, query TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(chat_id, category, name));
+            CREATE TABLE personality_traits (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, trait TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(chat_id, trait));
+            CREATE TABLE seen_alerts (chat_id INTEGER NOT NULL, item_hash TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', seen_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (chat_id, item_hash));
+            CREATE TABLE pending_actions (token TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, tool_name TEXT NOT NULL, args_json TEXT NOT NULL, summary TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+            INSERT INTO subscribers (chat_id, city, timezone, enabled) VALUES (9, 'Pune', 'Asia/Kolkata', 1);
+            PRAGMA user_version = 1;
+            """
+        )
+        conn.close()
+
+        migrated = ConversationMemory(db_path=v1_path)
+        self.assertEqual(migrated.get_schema_version(), CURRENT_SCHEMA_VERSION)
+        sub = migrated.get_subscriber(9)
+        self.assertIsNotNone(sub)
+        self.assertTrue(sub["monitoring_enabled"])
+        migrated.queue_alerts(9, [{"category": "topic", "interest": "AI", "title": "Hello"}])
+        self.assertEqual(len(migrated.pop_queued_alerts(9)), 1)
+
+    def test_online_backup_and_retention(self) -> None:
+        self.memory.upsert_fact(1, "city", "Pune")
+        backup_dir = Path(self.tmpdir.name) / "backups"
+        # Create two snapshots with explicit filenames to verify pruning reliably.
+        (backup_dir).mkdir(parents=True, exist_ok=True)
+        for old_name in ("test_20260101_000001.db", "test_20260101_000002.db"):
+            (backup_dir / old_name).write_bytes(b"old")
+
+        snap = self.memory.backup_database(backup_dir=backup_dir, keep=2)
+        self.assertTrue(snap.exists())
+        self.assertEqual(len(list(backup_dir.glob("test_*.db"))), 2)
+
+        restored = ConversationMemory(db_path=snap)
+        self.assertEqual(restored.list_facts(1)[0]["value"], "Pune")
+
+    def test_clear_history_keeps_facts_and_interests(self) -> None:
+        self.memory.add_message(1, "user", "Hi")
+        self.memory.upsert_fact(1, "pet", "Bruno the dog")
+        self.memory.upsert_interest(1, "topic", "SpaceX", query="SpaceX launches")
+
+        deleted = self.memory.clear_history(1)
+        self.assertEqual(deleted, 1)
+        self.assertEqual(self.memory.get_history(1), [])
+        self.assertEqual(self.memory.list_facts(1)[0]["value"], "Bruno the dog")
+        self.assertEqual(self.memory.list_interests(1)[0]["name"], "SpaceX")
+
+    def test_privacy_controls_export_and_queued_alerts(self) -> None:
+        self.memory.upsert_subscriber(7, city="Mumbai")
+        self.memory.upsert_fact(7, "name", "Sam")
+        self.memory.add_note(7, "Idea", "Build Juli")
+        self.memory.upsert_interest(7, "topic", "Cricket")
+        self.memory.upsert_personality_trait(7, "friendly", "uses emojis")
+        self.memory.mark_alert_seen(7, "abc", "Match result")
+        self.memory.queue_alerts(7, [{"category": "topic", "interest": "Cricket", "title": "Update"}])
+
+        exported = self.memory.export_chat_data(7)
+        self.assertEqual(exported["facts"][0]["value"], "Sam")
+        self.assertEqual(exported["notes"][0]["title"], "Idea")
+        self.assertEqual(exported["interests"][0]["name"], "Cricket")
+
+        self.memory.set_monitoring_enabled(7, False)
+        self.assertFalse(self.memory.is_monitoring_enabled(7))
+
+        counts = self.memory.reset_inferred_profile(7)
+        self.assertEqual(counts["interests"], 1)
+        self.assertEqual(counts["personality_traits"], 1)
+        self.assertEqual(counts["seen_alerts"], 1)
+        self.assertEqual(counts["queued_alerts"], 1)
+        # Explicit facts & notes survive inferred profile reset.
+        self.assertEqual(len(self.memory.list_facts(7)), 1)
+        self.assertEqual(len(self.memory.list_notes(7)), 1)
+
+    def test_notes_todos_reminders_and_pending_replay_protection(self) -> None:
+        note_id = self.memory.add_note(5, "Groceries", "Milk, bread")
+        self.assertEqual(len(self.memory.list_notes(5)), 1)
+        self.assertTrue(self.memory.delete_note(5, note_id))
+
+        todo_id = self.memory.add_todo(5, "Call dentist")
+        self.assertTrue(self.memory.complete_todo(5, todo_id))
+        self.assertEqual(self.memory.list_todos(5, include_done=False), [])
+
+        now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        rem_id = self.memory.add_reminder(5, "Stand up", "once", now_iso, now_iso, kind="plain")
+        due = self.memory.get_due_reminders(now_iso)
+        self.assertEqual([r["id"] for r in due], [rem_id])
+        self.memory.update_reminder_run(rem_id, next_run_at=None, active=False)
+        self.assertEqual(self.memory.get_due_reminders(now_iso), [])
+
+        pending = self.memory.create_pending_action(5, "delete_note", {"note_id": 1}, "Delete note #1?")
+        self.assertTrue(self.memory.resolve_pending_action(pending["token"], "confirmed"))
+        # Replay attempt must fail.
+        self.assertFalse(self.memory.resolve_pending_action(pending["token"], "confirmed"))
+
+
+if __name__ == "__main__":
+    unittest.main()

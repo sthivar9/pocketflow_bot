@@ -1,0 +1,17 @@
+[Unit]
+Description=Juli Telegram AI Assistant (pocketflow_bot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=juli
+WorkingDirectory=/opt/pocketflow_bot
+EnvironmentFile=/opt/pocketflow_bot/.env
+ExecStart=/opt/pocketflow_bot/.venv/bin/python run.py
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
