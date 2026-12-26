@@ -8,7 +8,7 @@ from telegram.ext import Application
 
 from juli.config import BotConfig
 from juli.flows import run_agent_flow, run_greeting_flow
-from juli.handlers import split_message
+from juli.formatter import send_formatted_to_chat
 from juli.memory import ConversationMemory
 from juli.monitor import analyze_chat_silently, collect_fresh_alerts_for_chat, format_alert_message
 from juli.stats import BotStats
@@ -51,13 +51,17 @@ async def _run_daily_greetings(
                         run_greeting_flow,
                         period,
                         city,
+                        chat_id=chat_id,
                         timezone=tz_name,
                         now=now,
                         personality_traits=traits,
+                        include_daily_brief=True,
+                        morning_gk_enabled=config.morning_gk_enabled,
+                        night_releases_enabled=config.night_releases_enabled,
+                        github_token=config.github_token,
                         llm_fn=llm_fn,
                     )
-                    for chunk in split_message(greeting):
-                        await application.bot.send_message(chat_id=chat_id, text=chunk)
+                    await send_formatted_to_chat(application.bot, chat_id, greeting)
                 except Exception:
                     logger.exception("Failed to send %s greeting to chat_id=%s", period, chat_id)
 
@@ -129,12 +133,11 @@ async def _run_due_reminders(application: Application) -> None:
                     persist_history=False,
                     depth=1,
                 )
-                text = f"⏰ Scheduled update:\n\n{outcome.reply}"
+                text = f"⏰ **Scheduled Update**\n\n{outcome.reply}"
             else:
-                text = f"⏰ Reminder: {message}"
+                text = f"⏰ **Reminder:** {message}"
 
-            for chunk in split_message(text):
-                await application.bot.send_message(chat_id=chat_id, text=chunk)
+            await send_formatted_to_chat(application.bot, chat_id, text)
         except Exception as exc:
             logger.exception("Failed to execute reminder #%s for chat_id=%s", reminder_id, chat_id)
             if stats:
@@ -174,9 +177,8 @@ async def _flush_queued_alerts(application: Application) -> int:
         queued = await asyncio.to_thread(memory.pop_queued_alerts, chat_id)
         if not queued:
             continue
-        text = format_alert_message(queued)
-        for chunk in split_message(text):
-            await application.bot.send_message(chat_id=chat_id, text=chunk)
+        text = format_alert_message(queued, chat_id=chat_id)
+        await send_formatted_to_chat(application.bot, chat_id, text)
         sent_total += len(queued)
         logger.info("Flushed %d queued quiet-hours alert(s) to chat_id=%s", len(queued), chat_id)
 
@@ -221,9 +223,8 @@ async def _run_proactive_monitor(application: Application) -> None:
                 )
                 continue
 
-            text = format_alert_message(alerts)
-            for chunk in split_message(text):
-                await application.bot.send_message(chat_id=chat_id, text=chunk)
+            text = format_alert_message(alerts, chat_id=chat_id)
+            await send_formatted_to_chat(application.bot, chat_id, text)
             total_sent += len(alerts)
             logger.info("Sent %d proactive alert(s) to chat_id=%s", len(alerts), chat_id)
         except Exception as exc:
@@ -260,12 +261,13 @@ async def scheduler_loop(application: Application) -> None:
     monitor_interval_seconds = config.monitor_interval_hours * 3600.0
     backup_interval_seconds = config.backup_interval_hours * 3600.0
 
-    # Take an initial safety snapshot on boot so backups always exist even on short-lived runs.
     await _run_database_backup(application)
 
     logger.info(
-        "Juli scheduler started (greetings=%s, monitor_every=%sh, quiet_hours=%s, backup_every=%sh)",
+        "Juli scheduler started (greetings=%s, morning_gk=%s, night_releases=%s, monitor_every=%sh, quiet_hours=%s, backup_every=%sh)",
         config.schedule,
+        "on" if config.morning_gk_enabled else "off",
+        "on" if config.night_releases_enabled else "off",
         config.monitor_interval_hours,
         f"{config.quiet_hours_start}-{config.quiet_hours_end}" if config.quiet_hours_enabled else "off",
         config.backup_interval_hours,

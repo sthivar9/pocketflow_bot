@@ -198,6 +198,9 @@ class BotConfig:
     webhooks_config_path: str = "webhooks.json"
     allow_local_webhooks: bool = False
     pending_action_ttl_seconds: int = 600
+    github_token: str = ""
+    morning_gk_enabled: bool = True
+    night_releases_enabled: bool = True
 
     def is_chat_allowed(self, chat_id: int) -> bool:
         """Return True if allowlist is unset (testing mode) or chat_id is allowlisted."""
@@ -259,4 +262,7 @@ class BotConfig:
             webhooks_config_path=webhooks_path,
             allow_local_webhooks=_parse_bool("ALLOW_LOCAL_WEBHOOKS", False),
             pending_action_ttl_seconds=_parse_int("PENDING_ACTION_TTL_SECONDS", 600, minimum=60),
+            github_token=os.getenv("GITHUB_TOKEN", "").strip(),
+            morning_gk_enabled=_parse_bool("MORNING_GK_ENABLED", True),
+            night_releases_enabled=_parse_bool("NIGHT_RELEASES_ENABLED", True),
         )

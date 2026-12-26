@@ -153,16 +153,28 @@ def collect_fresh_alerts_for_chat(
     return fresh
 
 
-def format_alert_message(alerts: list[dict[str, str]]) -> str:
-    """Format fresh proactive updates cleanly in Juli's friendly style."""
+def format_alert_message(alerts: list[dict[str, str]], *, chat_id: int = 0) -> str:
+    """Format fresh proactive updates as a clean, varied Telegram card."""
     if not alerts:
         return ""
-    lines = ["Hey! I spotted a few fresh updates you might like 😊:\n"]
-    for idx, item in enumerate(alerts, start=1):
+    from juli.formatter import format_card
+
+    items: list[str] = []
+    for item in alerts:
         emoji = {"event": "🎉", "place": "📍", "topic": "📰", "interest": "✨"}.get(
             item.get("category", "interest"), "✨"
         )
-        lines.append(f"{idx}. {emoji} {item['interest']}: {item['title']}")
-        if item.get("url"):
-            lines.append(f"   {item['url']}")
-    return "\n".join(lines)
+        title = item.get("title", "").strip()
+        url = item.get("url", "").strip()
+        interest = item.get("interest", "").strip()
+        linked = f"[{title}]({url})" if url.startswith(("http://", "https://")) else title
+        items.append(f"{emoji} **{interest}**: {linked}")
+
+    return format_card(
+        "Fresh Updates Spotted for You",
+        [("Highlights", items)],
+        chat_id=chat_id,
+        category="proactive_alert",
+        highlight="Picked these up quietly based on what we've chatted about!",
+        footer="Say 'stop tracking <topic>' anytime to mute alerts.",
+    )

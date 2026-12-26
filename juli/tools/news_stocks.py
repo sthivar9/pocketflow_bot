@@ -92,9 +92,9 @@ def get_stock_price(
             day_low = float(hist["Low"].iloc[-1]) if "Low" in hist else latest
             currency = "INR" if candidate.endswith((".NS", ".BO")) else "USD"
             try:
-                fast_info = getattr(ticker, "fast_info", None)
-                if fast_info and fast_info.get("currency"):
-                    currency = str(fast_info["currency"])
+                meta = getattr(ticker, "history_metadata", None)
+                if isinstance(meta, dict) and meta.get("currency"):
+                    currency = str(meta["currency"])
             except Exception:
                 pass
             return {

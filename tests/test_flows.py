@@ -203,12 +203,53 @@ class LLMAndFlowsTests(unittest.TestCase):
         result = run_greeting_flow(
             "night",
             "Mumbai",
+            include_daily_brief=False,
             llm_fn=lambda _m: (_ for _ in ()).throw(RuntimeError("rate limited")),
             weather_fn=lambda c: f"Weather in {c}: Clear, 25°C.",
         )
         self.assertIn("Good night", result)
         self.assertIn("sleep", result.lower())
         self.assertIn("Weather in Mumbai", result)
+
+    def test_morning_greeting_attaches_on_this_day_gk(self) -> None:
+        fake_otd = {
+            "date_label": "December 26",
+            "holidays": ["Boxing Day"],
+            "events": [{"year": 1991, "text": "Dissolution of the Soviet Union completed."}],
+            "india_highlights": ["Veer Bal Diwas observed across India"],
+            "births": ["1791: Charles Babbage"],
+        }
+        result = run_greeting_flow(
+            "morning",
+            "Pune",
+            chat_id=10,
+            now=datetime(2026, 12, 26, 8, 0, tzinfo=ZoneInfo("Asia/Kolkata")),
+            llm_fn=lambda _m: "Good morning! ☀️ Have you had breakfast yet?",
+            weather_fn=lambda c: f"Weather in {c}: Sunny, 22°C.",
+            on_this_day_fn=lambda _now: fake_otd,
+        )
+        self.assertIn("Boxing Day", result)
+        self.assertIn("Veer Bal Diwas", result)
+        self.assertIn("1991", result)
+        self.assertIn("Charles Babbage", result)
+
+    def test_night_greeting_attaches_max_five_releases(self) -> None:
+        fake_releases = [
+            {"title": f"Tool v{i}.0", "source": "GitHub", "url": f"https://github.com/org/repo{i}"}
+            for i in range(1, 8)
+        ]
+        result = run_greeting_flow(
+            "night",
+            "Pune",
+            chat_id=10,
+            now=datetime(2026, 12, 26, 22, 0, tzinfo=ZoneInfo("Asia/Kolkata")),
+            llm_fn=lambda _m: "Good night! 🌙 Time to sleep.",
+            weather_fn=lambda c: f"Weather in {c}: Clear, 18°C.",
+            releases_fn=lambda max_items=5, github_token=None: fake_releases[:max_items],
+        )
+        self.assertIn("Tool v1.0", result)
+        self.assertIn("Tool v5.0", result)
+        self.assertNotIn("Tool v6.0", result)
 
 
 if __name__ == "__main__":

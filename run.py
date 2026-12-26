@@ -19,11 +19,13 @@ from juli.handlers import (
     memory_command,
     notes_command,
     privacy_command,
+    releases_command,
     reminders_command,
     setcity_command,
     settz_command,
     start,
     status_command,
+    today_command,
     todos_command,
     weather_command,
 )
@@ -39,8 +41,8 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-# Prevent HTTP clients from logging full Telegram bot token URLs.
-for noisy_logger in ("httpx", "httpx2", "httpcore", "httpcore2"):
+# Prevent HTTP clients from logging full Telegram bot token URLs or noisy search traffic.
+for noisy_logger in ("httpx", "httpx2", "httpcore", "httpcore2", "primp"):
     logging.getLogger(noisy_logger).setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
@@ -86,6 +88,8 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("greet", greet_command))
+    app.add_handler(CommandHandler("today", today_command))
+    app.add_handler(CommandHandler("releases", releases_command))
     app.add_handler(CommandHandler("weather", weather_command))
     app.add_handler(CommandHandler("setcity", setcity_command))
     app.add_handler(CommandHandler("settz", settz_command))

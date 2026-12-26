@@ -62,8 +62,8 @@ class HandlersTests(unittest.TestCase):
         asyncio.run(status_command(update, context))
         sent_text = msg.reply_text.await_args.args[0]
         self.assertIn("Juli System Status", sent_text)
-        self.assertIn("mode=wal", sent_text)
-        self.assertIn("fallbacks=1", sent_text)
+        self.assertIn("mode=<code>wal</code>", sent_text)
+        self.assertIn("fallbacks=<code>1</code>", sent_text)
 
     def test_confirmation_callback_expiry_and_replay_protection(self) -> None:
         registry = build_default_registry(self.config)

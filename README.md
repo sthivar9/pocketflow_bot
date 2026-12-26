@@ -30,6 +30,10 @@ flowchart LR
 
 - **Friendly & Time-Aware**: Warm emoji-friendly assistant using `IST` by default (per-chat override via `/settz`), checking in on **breakfast**, **lunch**, **dinner**, and **sleep**, and sending scheduled greetings with live weather.
 - **Resilient PocketFlow Agent Loop**: Hybrid ReAct JSON loop with up to **5 tool steps**, live Telegram status updates, lenient JSON repair retries, and `AI_MODELS` fallback on HTTP `429` rate limits.
+- **Beautiful, Non-Repetitive Formatting (`juli/formatter.py`)**: Safe Markdown→Telegram HTML plugin (bold headings, blockquotes, links, inline/fenced code, bullets, auto plain-text fallback) with rotating visual layouts so consecutive messages never look repeated.
+- **Morning Special Days & Exam GK**: Morning greetings include today's observances, festivals, historical events, inventions, inaugurations, and India highlights from Wikimedia On This Day + Google News RSS (also on demand via `/today`).
+- **Nightly Software & Product Releases**: Night greetings include today's major software/product releases strictly point-wise, **max 5**, aggregated from GitHub Releases, Hacker News Algolia, and tech news (also via `/releases`).
+- **GitHub Tool Plugin (`juli/tools/github_tool.py`)**: Search public repositories, inspect repo stats, and fetch latest releases (optional `GITHUB_TOKEN` for higher rate limits).
 - **Zero-Extra-Key Tool Suite (`juli/tools/`)**:
   - **Web search & reader**: DuckDuckGo (`ddgs`) + SSRF-safe HTML/plain-text reader (blocks private/loopback/metadata IPv4 & IPv6 literals, capped at 6,000 chars)
   - **Weather & time**: Open-Meteo current weather, 3-day forecast (high/low, rain probability), UV index, US AQI/PM2.5, and local time lookup
@@ -147,6 +151,9 @@ python scripts/backup_db.py --keep 7
 | `USER_TIMEZONE` | `Asia/Kolkata` | Default IANA timezone (displayed as `IST`) |
 | `GREETING_CHAT_ID` | *(blank)* | Optional chat ID auto-subscribed on startup |
 | `MORNING_TIME` / `AFTERNOON_TIME` / `EVENING_TIME` / `NIGHT_TIME` | `08:00` / `13:00` / `18:00` / `22:00` | Daily greeting times (`HH:MM`) |
+| `MORNING_GK_ENABLED` | `true` | Include today's special day, festivals, history & exam GK in morning greetings |
+| `NIGHT_RELEASES_ENABLED` | `true` | Include max-5 major software & product releases in night greetings |
+| `GITHUB_TOKEN` | *(blank)* | Optional GitHub token for higher public API rate limits |
 | `MAX_AGENT_STEPS` | `5` | Max tool calls per message |
 | `ANALYSIS_BATCH_SIZE` | `5` | New messages before silent interest analysis runs |
 | `ANALYSIS_IDLE_MINUTES` | `10` | Idle gap before silent analysis runs |
@@ -165,7 +172,9 @@ python scripts/backup_db.py --keep 7
 ## Telegram Commands
 
 - `/start` — Meet Juli & enable daily weather greetings
-- `/greet` — Trigger a time-aware greeting with weather right now
+- `/greet` — Trigger a time-aware greeting with weather (+ morning GK / night releases)
+- `/today` — Today's special days, festivals, inventions, inaugurations & exam GK
+- `/releases` — Today's major software & product releases (max 5)
 - `/weather [city]` — Current weather, 3-day forecast, UV & air quality
 - `/setcity <city>` — Change your default city
 - `/settz <timezone>` — Override your timezone (e.g., `/settz IST`, `/settz Europe/London`)

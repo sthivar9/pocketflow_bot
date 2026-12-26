@@ -126,6 +126,8 @@ class ToolRegistry:
 
 
 def build_default_registry(config: BotConfig | None = None) -> ToolRegistry:
+    from juli.tools.daily_briefs import register_daily_brief_tools
+    from juli.tools.github_tool import register_github_tools
     from juli.tools.interests import register_interest_tools
     from juli.tools.news_stocks import register_news_stock_tools
     from juli.tools.personal import register_personal_tools
@@ -138,6 +140,8 @@ def build_default_registry(config: BotConfig | None = None) -> ToolRegistry:
     register_web_tools(registry)
     register_weather_tools(registry)
     register_news_stock_tools(registry)
+    register_daily_brief_tools(registry)
+    register_github_tools(registry)
     register_personal_tools(registry)
     register_reminder_tools(registry)
     register_interest_tools(registry)

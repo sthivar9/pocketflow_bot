@@ -90,9 +90,14 @@ class MonitorTests(unittest.TestCase):
             web_fn=lambda _q, max_results=2: [],
         )
         self.assertEqual(len(first_batch), 3)
-        formatted = format_alert_message(first_batch)
+        formatted = format_alert_message(first_batch, chat_id=88)
         self.assertIn("Story 0", formatted)
-        self.assertNotIn("*", formatted)
+        self.assertIn("AI", formatted)
+        from juli.formatter import markdown_to_telegram_html
+
+        rendered = markdown_to_telegram_html(formatted)
+        self.assertIn("<b>", rendered)
+        self.assertIn('<a href="https://news.example/0">Story 0</a>', rendered)
 
         second_batch = collect_fresh_alerts_for_chat(
             self.memory,
