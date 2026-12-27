@@ -10,8 +10,8 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_MODEL = "openrouter/free"
+DEFAULT_BASE_URL = "https://api.kitani.ai/v1"
+DEFAULT_MODEL = "qwen/qwen4-35b-a3b-uncensored"
 DEFAULT_CITY = "New Delhi"
 DEFAULT_TIMEZONE = "Asia/Kolkata"
 DEFAULT_SYSTEM_PROMPT = (
