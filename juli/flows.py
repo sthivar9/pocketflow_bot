@@ -12,6 +12,7 @@ from pocketflow import Flow, Node
 from juli.config import BotConfig
 from juli.llm import generate_reply
 from juli.memory import ConversationMemory
+from juli.persona import persona_block
 from juli.time_utils import (
     PERIOD_GREETING_FALLBACKS,
     format_time_context,
@@ -153,6 +154,12 @@ class PrepareAgentNode(Node):
         tool_docs = registry.render_tool_docs(ctx)
         style_note = format_variation_instruction(chat_id, "chat")
         protocol_msg = {"role": "system", "content": _build_agent_protocol_prompt(tool_docs, max_steps, style_note)}
+        today = None
+        if now and shared.get("persist_history", True) and ctx.depth == 0:
+            today = now.date()
+        persona = persona_block(chat_id, shared.get("user_name"), today)
+        if persona:
+            protocol_msg["content"] += "\n" + persona
         context_msg = {
             "role": "system",
             "content": format_time_context(
@@ -409,8 +416,12 @@ class GenerateGreetingNode(Node):
                 personality_traits=traits,
             ),
         }
+        greeting_messages = [time_context, {"role": "user", "content": prompt}]
+        persona = persona_block(chat_id)
+        if persona:
+            greeting_messages.insert(0, {"role": "system", "content": persona})
         try:
-            greeting_text = llm_fn([time_context, {"role": "user", "content": prompt}])
+            greeting_text = llm_fn(greeting_messages)
         except Exception:
             logger.exception("LLM greeting generation failed; using fallback for period=%s", period)
             fallback = PERIOD_GREETING_FALLBACKS.get(period, "Hello! 😊 Hope you're doing great!")
@@ -594,6 +605,7 @@ def run_agent_flow(
     on_status: StatusCallable | None = None,
     persist_history: bool = True,
     depth: int = 0,
+    user_name: str | None = None,
 ) -> AgentOutcome:
     """Run Juli's multi-tool PocketFlow agent loop and return the AgentOutcome."""
     from juli.time_utils import get_local_now
@@ -628,6 +640,7 @@ def run_agent_flow(
         "llm_fn": llm_fn,
         "on_status": on_status,
         "persist_history": persist_history,
+        "user_name": user_name,
     }
     flow = build_agent_flow()
     flow.run(shared)
@@ -649,6 +662,7 @@ def run_chat_flow(
     city: str | None = None,
     now: datetime | None = None,
     llm_fn: LLMCallable | None = None,
+    user_name: str | None = None,
 ) -> str:
     """Convenience wrapper running the agent flow and returning only the reply string."""
     active_config = config or BotConfig(
@@ -672,6 +686,7 @@ def run_chat_flow(
         city=city,
         now=now,
         llm_fn=llm_fn,
+        user_name=user_name,
     ).reply
 
 

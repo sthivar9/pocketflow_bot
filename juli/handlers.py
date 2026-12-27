@@ -645,6 +645,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             now=now,
             llm_fn=llm_fn,
             on_status=on_status,
+            user_name=update.effective_user.first_name if update.effective_user else None,
         )
     except Exception as exc:
         logger.exception("Failed to generate reply for chat_id=%s", chat_id)
