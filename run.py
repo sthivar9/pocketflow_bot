@@ -4,10 +4,14 @@ import logging
 from functools import partial
 
 from dotenv import load_dotenv
-from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
-from juli.config import BotConfig
-from juli.handlers import (
+# Load environment variables BEFORE importing any juli modules that read defaults.
+load_dotenv()
+
+from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters  # noqa: E402
+
+from juli.config import BotConfig  # noqa: E402
+from juli.handlers import (  # noqa: E402
     clear_command,
     export_command,
     greet_command,
@@ -18,6 +22,8 @@ from juli.handlers import (
     hooks_command,
     memory_command,
     notes_command,
+    nudge_command,
+    persona_command,
     privacy_command,
     releases_command,
     reminders_command,
@@ -29,13 +35,11 @@ from juli.handlers import (
     todos_command,
     weather_command,
 )
-from juli.llm import create_client, generate_reply
-from juli.memory import ConversationMemory
-from juli.scheduler import post_init, post_shutdown
-from juli.stats import BotStats
-from juli.tools.registry import build_default_registry
-
-load_dotenv()
+from juli.llm import create_client, generate_reply  # noqa: E402
+from juli.memory import ConversationMemory  # noqa: E402
+from juli.scheduler import post_init, post_shutdown  # noqa: E402
+from juli.stats import BotStats  # noqa: E402
+from juli.tools.registry import build_default_registry  # noqa: E402
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -57,12 +61,20 @@ def main() -> None:
 
     stats = BotStats()
     memory = ConversationMemory()
+    imported = memory.migrate_legacy_persona_db(config.persona_db_path)
+    if imported:
+        logger.info("Migrated %d legacy persona record(s) into %s", imported, memory.db_path)
+
     if config.greeting_chat_id is not None:
         memory.upsert_subscriber(config.greeting_chat_id, enabled=True)
         logger.info("Registered GREETING_CHAT_ID=%s for Juli greetings", config.greeting_chat_id)
 
     registry = build_default_registry(config)
-    client = create_client(api_key=config.ai_api_key, base_url=config.ai_base_url)
+    client = create_client(
+        api_key=config.ai_api_key,
+        base_url=config.ai_base_url,
+        timeout=config.llm_timeout_seconds,
+    )
     llm_fn = partial(
         generate_reply,
         client=client,
@@ -94,6 +106,8 @@ def main() -> None:
     app.add_handler(CommandHandler("setcity", setcity_command))
     app.add_handler(CommandHandler("settz", settz_command))
     app.add_handler(CommandHandler("greetings", greetings_command))
+    app.add_handler(CommandHandler("persona", persona_command))
+    app.add_handler(CommandHandler("nudge", nudge_command))
     app.add_handler(CommandHandler("memory", memory_command))
     app.add_handler(CommandHandler("notes", notes_command))
     app.add_handler(CommandHandler("todos", todos_command))
@@ -107,9 +121,11 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info(
-        "Juli (smart multi-tool PocketFlow assistant) is running (models=%s, allowlist=%s, db_schema=v%d, journal=%s)...",
+        "Juli (smart multi-tool PocketFlow assistant) is running (instance=%s, env=%s, models=%s, allowlist=%s, db_schema=v%d, journal=%s)...",
+        stats.instance_id,
+        config.app_env,
         ",".join(config.ai_models),
-        "enabled" if config.allowed_chat_ids else "open",
+        "strict" if config.require_chat_allowlist else ("allowlisted" if config.allowed_chat_ids else "open"),
         memory.get_schema_version(),
         memory.get_journal_mode(),
     )

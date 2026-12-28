@@ -99,10 +99,30 @@ def trigger_webhook(
     method = str(spec.get("method") or "POST").upper()
     owns_client = client is None
     active_timeout = timeout if timeout is not None else make_http_timeout(connect=5.0, read=12.0)
-    active_client = client or httpx.Client(timeout=active_timeout)
+    active_client = client or httpx.Client(timeout=active_timeout, follow_redirects=False)
     try:
-        resp = active_client.request(method, url, json=payload, headers=headers)
-        resp.raise_for_status()
+        from urllib.parse import urljoin
+
+        current_url = url
+        resp = None
+        for _ in range(4):
+            ok, reason = is_safe_url(current_url, allow_local=allow_local)
+            if not ok:
+                raise ValueError(f"Webhook URL rejected: {reason}")
+            resp = active_client.request(method, current_url, json=payload, headers=headers)
+            if resp.status_code in {301, 302, 303, 307, 308}:
+                location = resp.headers.get("location")
+                if not location:
+                    raise ValueError("Webhook redirect missing Location header.")
+                current_url = urljoin(current_url, location)
+                if resp.status_code == 303:
+                    method = "GET"
+                continue
+            resp.raise_for_status()
+            break
+        else:
+            raise ValueError("Webhook exceeded maximum redirect limit.")
+        assert resp is not None
         snippet = resp.text.strip()[:300]
         return f"Triggered '{action_name}' successfully (HTTP {resp.status_code}). {snippet}".strip()
     finally:

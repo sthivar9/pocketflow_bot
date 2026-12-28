@@ -13,7 +13,7 @@ from typing import Iterator
 from juli.config import DEFAULT_CITY, DEFAULT_TIMEZONE
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "conversations.db"
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 
 def _utc_now_iso() -> str:
@@ -211,6 +211,102 @@ class ConversationMemory:
                 "CREATE INDEX IF NOT EXISTS idx_queued_alerts_chat ON queued_alerts (chat_id, id);"
             )
             conn.execute("PRAGMA user_version = 2;")
+            version = 2
+
+        if version < 3:
+            msg_cols = {row["name"] for row in conn.execute("PRAGMA table_info(messages);").fetchall()}
+            if "update_id" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN update_id INTEGER;")
+            if "telegram_message_id" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN telegram_message_id INTEGER;")
+            if "message_kind" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN message_kind TEXT NOT NULL DEFAULT 'chat';")
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_dedup_update
+                    ON messages (chat_id, role, update_id)
+                    WHERE update_id IS NOT NULL;
+                """
+            )
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS message_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    message_text TEXT NOT NULL,
+                    message_kind TEXT NOT NULL DEFAULT 'chat',
+                    status TEXT NOT NULL CHECK(status IN ('pending', 'sent', 'failed')) DEFAULT 'pending',
+                    telegram_message_id INTEGER,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 3,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    sent_at TEXT,
+                    last_error TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_outbox_status ON message_outbox (status, id);
+                CREATE INDEX IF NOT EXISTS idx_outbox_chat ON message_outbox (chat_id, id);
+
+                CREATE TABLE IF NOT EXISTS scheduler_jobs (
+                    job_key TEXT PRIMARY KEY,
+                    job_type TEXT NOT NULL,
+                    chat_id INTEGER,
+                    due_at TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('pending', 'claimed', 'completed', 'failed')) DEFAULT 'pending',
+                    owner_id TEXT,
+                    lease_until TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    completed_at TEXT,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+                CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_status_due
+                    ON scheduler_jobs (status, due_at);
+
+                CREATE TABLE IF NOT EXISTS persona_state (
+                    chat_id INTEGER PRIMARY KEY,
+                    user_name TEXT,
+                    preferred_tone TEXT,
+                    playful_opt_in INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER,
+                    stage_override INTEGER,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+
+                CREATE TABLE IF NOT EXISTS persona_days (
+                    chat_id INTEGER NOT NULL,
+                    day TEXT NOT NULL,
+                    signal_type TEXT NOT NULL DEFAULT 'chat',
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    PRIMARY KEY (chat_id, day)
+                );
+
+                CREATE TABLE IF NOT EXISTS initiative_settings (
+                    chat_id INTEGER PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    frequency TEXT NOT NULL CHECK(frequency IN ('low', 'normal')) DEFAULT 'normal',
+                    unanswered_count INTEGER NOT NULL DEFAULT 0,
+                    last_sent_at TEXT,
+                    last_reply_at TEXT,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+
+                CREATE TABLE IF NOT EXISTS initiative_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    candidate_key TEXT NOT NULL UNIQUE,
+                    source TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL CHECK(status IN ('reserved', 'sent', 'skipped', 'failed')) DEFAULT 'reserved',
+                    skip_reason TEXT,
+                    sent_at TEXT,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+                CREATE INDEX IF NOT EXISTS idx_initiative_log_chat_status
+                    ON initiative_log (chat_id, status, sent_at);
+                """
+            )
+            conn.execute("PRAGMA user_version = 3;")
 
     def get_schema_version(self) -> int:
         with self._read_conn() as conn:
@@ -263,13 +359,40 @@ class ConversationMemory:
 
     # ---- Messages (chat history) ----
 
-    def add_message(self, chat_id: int, role: str, content: str) -> int:
+    def add_message(
+        self,
+        chat_id: int,
+        role: str,
+        content: str,
+        *,
+        update_id: int | None = None,
+        telegram_message_id: int | None = None,
+        message_kind: str = "chat",
+    ) -> int:
         with self._write_conn() as conn:
+            if update_id is not None:
+                existing = conn.execute(
+                    "SELECT id FROM messages WHERE chat_id = ? AND role = ? AND update_id = ?",
+                    (chat_id, role, update_id),
+                ).fetchone()
+                if existing:
+                    return int(existing["id"])
             cursor = conn.execute(
-                "INSERT INTO messages (chat_id, role, content) VALUES (?, ?, ?)",
-                (chat_id, role, content),
+                """
+                INSERT INTO messages (chat_id, role, content, update_id, telegram_message_id, message_kind)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (chat_id, role, content, update_id, telegram_message_id, message_kind),
             )
             return int(cursor.lastrowid)
+
+    def has_inbound_update(self, chat_id: int, update_id: int) -> bool:
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM messages WHERE chat_id = ? AND role = 'user' AND update_id = ?",
+                (chat_id, update_id),
+            ).fetchone()
+        return row is not None
 
     def get_history(self, chat_id: int, limit: int = 20) -> list[dict[str, str]]:
         if limit <= 0:
@@ -796,7 +919,7 @@ class ConversationMemory:
         }
 
     def export_chat_data(self, chat_id: int) -> dict:
-        """Export a chat's personal memory, settings, and silently inferred profile as JSON-ready dict."""
+        """Export a chat's personal memory, settings, persona, initiative, and inferred profile as JSON-ready dict."""
         return {
             "exported_at": _utc_now_iso(),
             "chat_id": chat_id,
@@ -807,6 +930,10 @@ class ConversationMemory:
             "reminders": self.list_reminders(chat_id, active_only=False),
             "interests": self.list_interests(chat_id, active_only=False),
             "personality_traits": self.list_personality_traits(chat_id),
+            "persona": self.get_persona_state(chat_id),
+            "persona_days_count": self.count_persona_days(chat_id),
+            "initiative": self.get_initiative_settings(chat_id),
+            "outbox_summary": self.get_outbox_stats(chat_id=chat_id),
         }
 
     # ---- Pending Confirmation Actions ----
@@ -865,3 +992,522 @@ class ConversationMemory:
                 (status, token),
             )
             return cursor.rowcount > 0
+
+    # ---- Outbox (idempotent outbound delivery) ----
+
+    def enqueue_outbox_message(
+        self,
+        chat_id: int,
+        idempotency_key: str,
+        message_text: str,
+        message_kind: str = "chat",
+        *,
+        max_attempts: int = 3,
+    ) -> dict:
+        with self._write_conn() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO message_outbox (chat_id, idempotency_key, message_text, message_kind, max_attempts)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (chat_id, idempotency_key, message_text, message_kind, max(1, max_attempts)),
+            )
+            row = conn.execute(
+                "SELECT * FROM message_outbox WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+        return dict(row)
+
+    def mark_outbox_attempt(self, outbox_id: int) -> None:
+        with self._write_conn() as conn:
+            conn.execute(
+                "UPDATE message_outbox SET attempts = attempts + 1 WHERE id = ?",
+                (outbox_id,),
+            )
+
+    def mark_outbox_sent(self, outbox_id: int, telegram_message_id: int | None = None) -> None:
+        now_iso = _utc_now_iso()
+        with self._write_conn() as conn:
+            conn.execute(
+                """
+                UPDATE message_outbox
+                SET status = 'sent', telegram_message_id = COALESCE(?, telegram_message_id),
+                    sent_at = ?, last_error = NULL
+                WHERE id = ?
+                """,
+                (telegram_message_id, now_iso, outbox_id),
+            )
+
+    def mark_outbox_failed(self, outbox_id: int, error: str, *, terminal: bool = False) -> None:
+        with self._write_conn() as conn:
+            if terminal:
+                conn.execute(
+                    "UPDATE message_outbox SET status = 'failed', last_error = ? WHERE id = ?",
+                    (error[:300], outbox_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE message_outbox
+                    SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+                        last_error = ?
+                    WHERE id = ?
+                    """,
+                    (error[:300], outbox_id),
+                )
+
+    def get_outbox_stats(self, *, chat_id: int | None = None) -> dict[str, int]:
+        with self._read_conn() as conn:
+            if chat_id is not None:
+                rows = conn.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM message_outbox WHERE chat_id = ? GROUP BY status",
+                    (chat_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM message_outbox GROUP BY status"
+                ).fetchall()
+        counts = {"pending": 0, "sent": 0, "failed": 0}
+        for row in rows:
+            counts[str(row["status"])] = int(row["cnt"])
+        return counts
+
+    # ---- Persistent Scheduler Jobs with Atomic Lease ----
+
+    def ensure_scheduler_job(
+        self,
+        job_key: str,
+        job_type: str,
+        due_at: str,
+        *,
+        chat_id: int | None = None,
+    ) -> dict:
+        with self._write_conn() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO scheduler_jobs (job_key, job_type, chat_id, due_at, status)
+                VALUES (?, ?, ?, ?, 'pending')
+                """,
+                (job_key, job_type, chat_id, due_at),
+            )
+            row = conn.execute(
+                "SELECT * FROM scheduler_jobs WHERE job_key = ?",
+                (job_key,),
+            ).fetchone()
+        return dict(row)
+
+    def claim_scheduler_job(
+        self,
+        job_key: str,
+        owner_id: str,
+        *,
+        lease_seconds: int = 120,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Atomically claim a pending job or reclaim one whose lease has expired."""
+        now = (now_utc or datetime.now(timezone.utc)).replace(microsecond=0)
+        now_iso = now.isoformat()
+        lease_iso = (now + timedelta(seconds=max(10, lease_seconds))).isoformat()
+        with self._write_conn() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE scheduler_jobs
+                SET status = 'claimed',
+                    owner_id = ?,
+                    lease_until = ?,
+                    attempts = attempts + 1,
+                    updated_at = ?
+                WHERE job_key = ?
+                  AND (
+                      status = 'pending'
+                      OR (status = 'claimed' AND lease_until IS NOT NULL AND lease_until <= ?)
+                  )
+                """,
+                (owner_id, lease_iso, now_iso, job_key, now_iso),
+            )
+            return cursor.rowcount > 0
+
+    def complete_scheduler_job(self, job_key: str, *, owner_id: str | None = None) -> None:
+        now_iso = _utc_now_iso()
+        with self._write_conn() as conn:
+            if owner_id:
+                conn.execute(
+                    """
+                    UPDATE scheduler_jobs
+                    SET status = 'completed', completed_at = ?, lease_until = NULL,
+                        last_error = NULL, updated_at = ?
+                    WHERE job_key = ? AND owner_id = ?
+                    """,
+                    (now_iso, now_iso, job_key, owner_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE scheduler_jobs
+                    SET status = 'completed', completed_at = ?, lease_until = NULL,
+                        last_error = NULL, updated_at = ?
+                    WHERE job_key = ?
+                    """,
+                    (now_iso, now_iso, job_key),
+                )
+
+    def fail_scheduler_job(self, job_key: str, error: str, *, terminal: bool = True) -> None:
+        now_iso = _utc_now_iso()
+        new_status = "failed" if terminal else "pending"
+        with self._write_conn() as conn:
+            conn.execute(
+                """
+                UPDATE scheduler_jobs
+                SET status = ?, lease_until = NULL, last_error = ?, updated_at = ?
+                WHERE job_key = ?
+                """,
+                (new_status, error[:300], now_iso, job_key),
+            )
+
+    def get_scheduler_job_counts(self) -> dict[str, int]:
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM scheduler_jobs GROUP BY status"
+            ).fetchall()
+        counts = {"pending": 0, "claimed": 0, "completed": 0, "failed": 0}
+        for row in rows:
+            counts[str(row["status"])] = int(row["cnt"])
+        return counts
+
+    # ---- Unified Persona State & Progression ----
+
+    def get_persona_state(self, chat_id: int) -> dict:
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM persona_state WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+        if not row:
+            return {
+                "chat_id": chat_id,
+                "user_name": None,
+                "preferred_tone": None,
+                "playful_opt_in": False,
+                "enabled": None,
+                "stage_override": None,
+            }
+        return {
+            "chat_id": int(row["chat_id"]),
+            "user_name": row["user_name"],
+            "preferred_tone": row["preferred_tone"],
+            "playful_opt_in": bool(row["playful_opt_in"]),
+            "enabled": None if row["enabled"] is None else bool(row["enabled"]),
+            "stage_override": row["stage_override"],
+        }
+
+    def update_persona_state(
+        self,
+        chat_id: int,
+        *,
+        user_name: str | None = None,
+        preferred_tone: str | None = None,
+        playful_opt_in: bool | None = None,
+        enabled: bool | None = None,
+        stage_override: int | None = None,
+    ) -> dict:
+        current = self.get_persona_state(chat_id)
+        new_name = user_name if user_name is not None else current["user_name"]
+        new_tone = preferred_tone if preferred_tone is not None else current["preferred_tone"]
+        new_playful = int(playful_opt_in if playful_opt_in is not None else current["playful_opt_in"])
+        new_enabled = current["enabled"] if enabled is None else enabled
+        new_enabled_db = None if new_enabled is None else int(new_enabled)
+        new_override = stage_override if stage_override is not None else current["stage_override"]
+        with self._write_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO persona_state (chat_id, user_name, preferred_tone, playful_opt_in, enabled, stage_override, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    user_name = excluded.user_name,
+                    preferred_tone = excluded.preferred_tone,
+                    playful_opt_in = excluded.playful_opt_in,
+                    enabled = excluded.enabled,
+                    stage_override = excluded.stage_override,
+                    updated_at = datetime('now')
+                """,
+                (chat_id, new_name, new_tone, new_playful, new_enabled_db, new_override),
+            )
+        return self.get_persona_state(chat_id)
+
+    def record_persona_day(self, chat_id: int, day_iso: str, *, signal_type: str = "chat") -> None:
+        with self._write_conn() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO persona_days (chat_id, day, signal_type) VALUES (?, ?, ?)",
+                (chat_id, day_iso, signal_type),
+            )
+
+    def count_persona_days(self, chat_id: int) -> int:
+        with self._read_conn() as conn:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM persona_days WHERE chat_id = ?",
+                    (chat_id,),
+                ).fetchone()[0]
+            )
+
+    def reset_persona_state(self, chat_id: int) -> dict[str, int]:
+        with self._write_conn() as conn:
+            days_del = conn.execute("DELETE FROM persona_days WHERE chat_id = ?", (chat_id,)).rowcount
+            state_del = conn.execute("DELETE FROM persona_state WHERE chat_id = ?", (chat_id,)).rowcount
+        return {"persona_days": days_del, "persona_state": state_del}
+
+    def migrate_legacy_persona_db(self, legacy_path: str | Path) -> int:
+        """One-time safe import of legacy juli_persona.db rows into main DB."""
+        path = Path(legacy_path)
+        if not path.exists() or path.resolve() == self.db_path.resolve():
+            return 0
+        imported = 0
+        src = sqlite3.connect(path, timeout=5.0)
+        try:
+            tables = {
+                row[0]
+                for row in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "names" in tables:
+                for chat_id, name in src.execute("SELECT chat_id, name FROM names").fetchall():
+                    current = self.get_persona_state(int(chat_id))
+                    if not current["user_name"] and name:
+                        self.update_persona_state(int(chat_id), user_name=str(name))
+                        imported += 1
+            if "days" in tables:
+                with self._write_conn() as conn:
+                    for chat_id, day in src.execute("SELECT chat_id, day FROM days").fetchall():
+                        cur = conn.execute(
+                            "INSERT OR IGNORE INTO persona_days (chat_id, day, signal_type) VALUES (?, ?, 'legacy')",
+                            (int(chat_id), str(day)),
+                        )
+                        imported += cur.rowcount
+        finally:
+            src.close()
+        return imported
+
+    # ---- Proactive Initiative Settings & Audit Log ----
+
+    def get_initiative_settings(self, chat_id: int, *, default_enabled: bool = False) -> dict:
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM initiative_settings WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+        if not row:
+            return {
+                "chat_id": chat_id,
+                "enabled": default_enabled,
+                "frequency": "normal",
+                "unanswered_count": 0,
+                "last_sent_at": None,
+                "last_reply_at": None,
+            }
+        return {
+            "chat_id": int(row["chat_id"]),
+            "enabled": bool(row["enabled"]),
+            "frequency": str(row["frequency"]),
+            "unanswered_count": int(row["unanswered_count"]),
+            "last_sent_at": row["last_sent_at"],
+            "last_reply_at": row["last_reply_at"],
+        }
+
+    def set_initiative_enabled(self, chat_id: int, enabled: bool) -> dict:
+        with self._write_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO initiative_settings (chat_id, enabled, updated_at)
+                VALUES (?, ?, datetime('now'))
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    updated_at = datetime('now')
+                """,
+                (chat_id, int(enabled)),
+            )
+        return self.get_initiative_settings(chat_id)
+
+    def set_initiative_frequency(self, chat_id: int, frequency: str) -> dict:
+        clean = frequency.strip().lower()
+        if clean not in {"low", "normal"}:
+            raise ValueError("Frequency must be 'low' or 'normal'.")
+        with self._write_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO initiative_settings (chat_id, frequency, updated_at)
+                VALUES (?, ?, datetime('now'))
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    frequency = excluded.frequency,
+                    updated_at = datetime('now')
+                """,
+                (chat_id, clean),
+            )
+        return self.get_initiative_settings(chat_id)
+
+    def record_user_reply_for_initiative(self, chat_id: int) -> None:
+        now_iso = _utc_now_iso()
+        with self._write_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO initiative_settings (chat_id, unanswered_count, last_reply_at, updated_at)
+                VALUES (?, 0, ?, datetime('now'))
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    unanswered_count = 0,
+                    last_reply_at = excluded.last_reply_at,
+                    updated_at = datetime('now')
+                """,
+                (chat_id, now_iso),
+            )
+
+    def list_initiative_opted_in_chats(self) -> list[int]:
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                "SELECT chat_id FROM initiative_settings WHERE enabled = 1"
+            ).fetchall()
+        return [int(row["chat_id"]) for row in rows]
+
+    def has_initiative_candidate(self, candidate_key: str) -> bool:
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM initiative_log WHERE candidate_key = ?",
+                (candidate_key,),
+            ).fetchone()
+        return row is not None
+
+    def count_initiative_sent_today(self, *, chat_id: int | None = None, day_prefix: str | None = None) -> int:
+        prefix = day_prefix or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self._read_conn() as conn:
+            if chat_id is not None:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM initiative_log WHERE chat_id = ? AND status = 'sent' AND sent_at LIKE ?",
+                    (chat_id, f"{prefix}%"),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM initiative_log WHERE status = 'sent' AND sent_at LIKE ?",
+                    (f"{prefix}%",),
+                ).fetchone()
+        return int(row[0])
+
+    def reserve_initiative_slot(
+        self,
+        chat_id: int,
+        candidate_key: str,
+        source: str,
+        summary: str,
+        *,
+        max_per_day: int = 2,
+        min_gap_hours: float = 6.0,
+        max_unanswered: int = 1,
+        now_utc: datetime | None = None,
+        day_prefix: str | None = None,
+    ) -> tuple[bool, str]:
+        """Atomically verify consent/caps/gap/unanswered/dedup and reserve an initiative delivery."""
+        now = (now_utc or datetime.now(timezone.utc)).replace(microsecond=0)
+        prefix = day_prefix or now.strftime("%Y-%m-%d")
+        with self._write_conn() as conn:
+            settings = conn.execute(
+                "SELECT enabled, frequency, unanswered_count, last_sent_at FROM initiative_settings WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            if not settings or not bool(settings["enabled"]):
+                return False, "not_opted_in"
+
+            freq = str(settings["frequency"] or "normal")
+            effective_cap = 1 if freq == "low" else max_per_day
+            effective_gap = max(min_gap_hours, 12.0) if freq == "low" else min_gap_hours
+
+            if int(settings["unanswered_count"]) >= max_unanswered:
+                return False, "unanswered_limit"
+
+            last_sent_raw = settings["last_sent_at"]
+            if last_sent_raw:
+                try:
+                    last_dt = datetime.fromisoformat(str(last_sent_raw).replace("Z", "+00:00"))
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    if (now - last_dt).total_seconds() < effective_gap * 3600.0:
+                        return False, "min_gap"
+                except ValueError:
+                    pass
+
+            sent_today = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM initiative_log WHERE chat_id = ? AND status = 'sent' AND sent_at LIKE ?",
+                    (chat_id, f"{prefix}%"),
+                ).fetchone()[0]
+            )
+            if sent_today >= effective_cap:
+                return False, "daily_cap"
+
+            dup = conn.execute(
+                "SELECT 1 FROM initiative_log WHERE candidate_key = ?",
+                (candidate_key,),
+            ).fetchone()
+            if dup:
+                return False, "duplicate"
+
+            conn.execute(
+                """
+                INSERT INTO initiative_log (chat_id, candidate_key, source, summary, status)
+                VALUES (?, ?, ?, ?, 'reserved')
+                """,
+                (chat_id, candidate_key, source, summary[:240]),
+            )
+        return True, "reserved"
+
+    def finalize_initiative_delivery(
+        self,
+        chat_id: int,
+        candidate_key: str,
+        *,
+        sent: bool,
+        error: str = "",
+        now_utc: datetime | None = None,
+    ) -> None:
+        now_iso = (now_utc or datetime.now(timezone.utc)).replace(microsecond=0).isoformat()
+        with self._write_conn() as conn:
+            if sent:
+                conn.execute(
+                    "UPDATE initiative_log SET status = 'sent', sent_at = ?, skip_reason = NULL WHERE candidate_key = ?",
+                    (now_iso, candidate_key),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO initiative_settings (chat_id, unanswered_count, last_sent_at, updated_at)
+                    VALUES (?, 1, ?, datetime('now'))
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        unanswered_count = unanswered_count + 1,
+                        last_sent_at = excluded.last_sent_at,
+                        updated_at = datetime('now')
+                    """,
+                    (chat_id, now_iso),
+                )
+            else:
+                conn.execute(
+                    "UPDATE initiative_log SET status = 'failed', skip_reason = ? WHERE candidate_key = ?",
+                    (error[:240], candidate_key),
+                )
+
+    # ---- Retention Cleanup ----
+
+    def prune_old_records(self, *, message_days: int = 90, outbox_days: int = 14) -> dict[str, int]:
+        msg_cutoff = (datetime.now(timezone.utc) - timedelta(days=max(7, message_days))).strftime("%Y-%m-%d %H:%M:%S")
+        out_cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, outbox_days))).strftime("%Y-%m-%d %H:%M:%S")
+        with self._write_conn() as conn:
+            outbox_deleted = conn.execute(
+                "DELETE FROM message_outbox WHERE status IN ('sent', 'failed') AND created_at < ?",
+                (out_cutoff,),
+            ).rowcount
+            jobs_deleted = conn.execute(
+                "DELETE FROM scheduler_jobs WHERE status IN ('completed', 'failed') AND updated_at < ?",
+                (out_cutoff,),
+            ).rowcount
+            messages_deleted = conn.execute(
+                "DELETE FROM messages WHERE created_at < ?",
+                (msg_cutoff,),
+            ).rowcount
+        return {
+            "outbox": outbox_deleted,
+            "scheduler_jobs": jobs_deleted,
+            "messages": messages_deleted,
+        }

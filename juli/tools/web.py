@@ -13,6 +13,7 @@ from juli.tools.security import make_http_timeout, wrap_untrusted_content
 
 MAX_PAGE_CHARS = 6000
 MAX_REDIRECTS = 5
+MAX_RESPONSE_BYTES = 1_500_000
 
 
 def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -135,6 +136,11 @@ def fetch_webpage(
             raise ValueError("Too many redirects.")
 
         assert resp is not None
+        content_length = resp.headers.get("content-length")
+        if content_length and content_length.isdigit() and int(content_length) > MAX_RESPONSE_BYTES:
+            raise ValueError(f"Response too large ({int(content_length)} bytes; max {MAX_RESPONSE_BYTES}).")
+        if len(resp.content) > MAX_RESPONSE_BYTES:
+            raise ValueError(f"Response body exceeded max size ({MAX_RESPONSE_BYTES} bytes).")
         content_type = (resp.headers.get("content-type") or "").lower()
         if "text/html" not in content_type and "text/plain" not in content_type and content_type:
             raise ValueError(f"Unsupported content type: {content_type} (HTML/plain text only).")

@@ -9,6 +9,7 @@ from openai import OpenAI, RateLimitError
 
 from juli.config import DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT
 from juli.stats import BotStats
+from juli.tools.security import redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -16,12 +17,13 @@ logger = logging.getLogger(__name__)
 def create_client(
     api_key: str | None = None,
     base_url: str | None = None,
+    timeout: float = 35.0,
 ) -> OpenAI:
     key = api_key or os.getenv("AI_API_KEY")
     if not key:
         raise ValueError("AI_API_KEY environment variable is not set")
     url = base_url or os.getenv("AI_BASE_URL") or DEFAULT_BASE_URL
-    return OpenAI(api_key=key, base_url=url, max_retries=0, timeout=45.0)
+    return OpenAI(api_key=key, base_url=url, max_retries=0, timeout=timeout)
 
 
 def generate_reply(
@@ -36,9 +38,10 @@ def generate_reply(
     retry_delay_seconds: float = 1.5,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str:
-    """Send conversation messages to OpenRouter API with model fallback, 429 backoff, and stats tracking."""
+    """Send conversation messages to OpenAI-compatible API with model fallback, 429 backoff, and stats tracking."""
     active_client = client or create_client()
     active_prompt = system_prompt or os.getenv("SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT
+    secret_hints = tuple(filter(None, (os.getenv("AI_API_KEY", ""), os.getenv("BOT_TOKEN", ""))))
 
     if models:
         candidate_models = tuple(dict.fromkeys(m for m in models if m))
@@ -67,7 +70,7 @@ def generate_reply(
                 if not content or not content.strip():
                     raise ValueError(f"LLM model {candidate!r} returned an empty response")
                 if stats is not None:
-                    stats.record_llm_call(fallback_used=fallback_used)
+                    stats.record_llm_call(fallback_used=fallback_used, model=candidate)
                 return content.strip()
             except RateLimitError as exc:
                 last_error = exc
@@ -81,16 +84,18 @@ def generate_reply(
                     sleep_fn(retry_delay_seconds * (2 ** attempt))
             except ValueError as exc:
                 last_error = exc
-                logger.warning("Empty/invalid response from model=%s: %s", candidate, exc)
+                safe_msg = redact_secrets(str(exc), secret_hints)
+                logger.warning("Empty/invalid response from model=%s: %s", candidate, safe_msg)
                 if attempt + 1 < attempts:
                     sleep_fn(retry_delay_seconds)
             except Exception as exc:
                 last_error = exc
+                safe_msg = redact_secrets(str(exc), secret_hints)
                 logger.warning(
                     "Model=%s failed (%s: %s); trying fallback if available",
                     candidate,
                     type(exc).__name__,
-                    exc,
+                    safe_msg,
                 )
                 break
 
@@ -98,7 +103,7 @@ def generate_reply(
         stats.record_llm_call(
             fallback_used=len(candidate_models) > 1,
             failed=True,
-            error=str(last_error) if last_error else "No LLM models configured",
+            error=redact_secrets(str(last_error), secret_hints) if last_error else "No LLM models configured",
         )
     if last_error is not None:
         raise last_error

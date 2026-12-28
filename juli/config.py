@@ -185,7 +185,12 @@ class BotConfig:
     greeting_chat_id: int | None = None
     ai_models: tuple[str, ...] = (DEFAULT_MODEL,)
     allowed_chat_ids: frozenset[int] = frozenset()
+    app_env: str = "development"
+    require_chat_allowlist: bool = False
     max_agent_steps: int = 5
+    tool_timeout_seconds: float = 20.0
+    turn_timeout_seconds: float = 90.0
+    llm_timeout_seconds: float = 35.0
     analysis_batch_size: int = 5
     analysis_idle_minutes: int = 10
     monitor_interval_hours: float = 3.0
@@ -193,6 +198,9 @@ class BotConfig:
     quiet_hours_enabled: bool = False
     quiet_hours_start: str = "23:00"
     quiet_hours_end: str = "07:00"
+    greeting_grace_minutes: int = 120
+    outbox_max_attempts: int = 3
+    scheduler_max_concurrency: int = 3
     backup_interval_hours: float = 24.0
     backup_keep_count: int = 7
     webhooks_config_path: str = "webhooks.json"
@@ -201,10 +209,22 @@ class BotConfig:
     github_token: str = ""
     morning_gk_enabled: bool = True
     night_releases_enabled: bool = True
+    initiative_enabled_default: bool = False
+    initiative_max_per_day: int = 2
+    initiative_min_gap_hours: float = 6.0
+    initiative_max_unanswered: int = 1
+    initiative_quiet_hours_start: str = "23:00"
+    initiative_quiet_hours_end: str = "07:00"
+    persona_mode: str = "rival"
+    persona_db_path: str = "data/juli_persona.db"
+    message_retention_days: int = 90
+    outbox_retention_days: int = 14
 
     def is_chat_allowed(self, chat_id: int) -> bool:
-        """Return True if allowlist is unset (testing mode) or chat_id is allowlisted."""
-        return not self.allowed_chat_ids or chat_id in self.allowed_chat_ids
+        """Return True if allowlist is unset (non-strict mode) or chat_id is allowlisted."""
+        if self.allowed_chat_ids:
+            return chat_id in self.allowed_chat_ids
+        return not self.require_chat_allowlist
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -220,6 +240,15 @@ class BotConfig:
         parsed_base = urlparse(ai_base_url)
         if parsed_base.scheme not in {"http", "https"} or not parsed_base.hostname:
             raise ValueError(f"AI_BASE_URL must be a valid http/https URL, got {ai_base_url!r}")
+
+        app_env = (os.getenv("APP_ENV") or "development").strip().lower()
+        require_allowlist = _parse_bool("REQUIRE_CHAT_ALLOWLIST", app_env == "production")
+        allowed_chat_ids = _parse_chat_id_allowlist()
+        if require_allowlist and not allowed_chat_ids:
+            raise ValueError(
+                "Production mode (REQUIRE_CHAT_ALLOWLIST=true / APP_ENV=production) requires "
+                "ALLOWED_CHAT_IDS to contain at least one Telegram chat ID."
+            )
 
         raw_chat_id = os.getenv("GREETING_CHAT_ID", "").strip()
         greeting_chat_id: int | None = None
@@ -248,8 +277,13 @@ class BotConfig:
             history_limit=get_history_limit(),
             schedule=get_greeting_schedule(),
             greeting_chat_id=greeting_chat_id,
-            allowed_chat_ids=_parse_chat_id_allowlist(),
+            allowed_chat_ids=allowed_chat_ids,
+            app_env=app_env,
+            require_chat_allowlist=require_allowlist,
             max_agent_steps=_parse_int("MAX_AGENT_STEPS", 5, minimum=1),
+            tool_timeout_seconds=_parse_float("TOOL_TIMEOUT_SECONDS", 20.0, minimum=1.0),
+            turn_timeout_seconds=_parse_float("TURN_TIMEOUT_SECONDS", 90.0, minimum=5.0),
+            llm_timeout_seconds=_parse_float("LLM_TIMEOUT_SECONDS", 35.0, minimum=5.0),
             analysis_batch_size=_parse_int("ANALYSIS_BATCH_SIZE", 5, minimum=1),
             analysis_idle_minutes=_parse_int("ANALYSIS_IDLE_MINUTES", 10, minimum=1),
             monitor_interval_hours=_parse_float("MONITOR_INTERVAL_HOURS", 3.0, minimum=0.25),
@@ -257,6 +291,9 @@ class BotConfig:
             quiet_hours_enabled=_parse_bool("QUIET_HOURS_ENABLED", False),
             quiet_hours_start=_validate_hhmm(os.getenv("QUIET_HOURS_START", "23:00"), "23:00", "QUIET_HOURS_START"),
             quiet_hours_end=_validate_hhmm(os.getenv("QUIET_HOURS_END", "07:00"), "07:00", "QUIET_HOURS_END"),
+            greeting_grace_minutes=_parse_int("GREETING_GRACE_MINUTES", 120, minimum=1),
+            outbox_max_attempts=_parse_int("OUTBOX_MAX_ATTEMPTS", 3, minimum=1),
+            scheduler_max_concurrency=_parse_int("SCHEDULER_MAX_CONCURRENCY", 3, minimum=1),
             backup_interval_hours=_parse_float("BACKUP_INTERVAL_HOURS", 24.0, minimum=1.0),
             backup_keep_count=_parse_int("BACKUP_KEEP_COUNT", 7, minimum=1),
             webhooks_config_path=webhooks_path,
@@ -265,4 +302,18 @@ class BotConfig:
             github_token=os.getenv("GITHUB_TOKEN", "").strip(),
             morning_gk_enabled=_parse_bool("MORNING_GK_ENABLED", True),
             night_releases_enabled=_parse_bool("NIGHT_RELEASES_ENABLED", True),
+            initiative_enabled_default=_parse_bool("JULI_INITIATIVE", False),
+            initiative_max_per_day=_parse_int("JULI_MAX_PER_DAY", 2, minimum=1),
+            initiative_min_gap_hours=_parse_float("JULI_MIN_GAP_HOURS", 6.0, minimum=0.25),
+            initiative_max_unanswered=_parse_int("JULI_MAX_UNANSWERED", 1, minimum=1),
+            initiative_quiet_hours_start=_validate_hhmm(
+                os.getenv("JULI_QUIET_HOURS_START", "23:00"), "23:00", "JULI_QUIET_HOURS_START"
+            ),
+            initiative_quiet_hours_end=_validate_hhmm(
+                os.getenv("JULI_QUIET_HOURS_END", "07:00"), "07:00", "JULI_QUIET_HOURS_END"
+            ),
+            persona_mode=(os.getenv("JULI_PERSONA", "rival").strip().lower() or "rival"),
+            persona_db_path=os.getenv("JULI_PERSONA_DB", "data/juli_persona.db").strip() or "data/juli_persona.db",
+            message_retention_days=_parse_int("MESSAGE_RETENTION_DAYS", 90, minimum=7),
+            outbox_retention_days=_parse_int("OUTBOX_RETENTION_DAYS", 14, minimum=1),
         )

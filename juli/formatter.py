@@ -319,14 +319,15 @@ async def send_formatted_to_chat(
     *,
     reply_markup=None,
     disable_web_page_preview: bool = True,
-) -> None:
-    """Proactively send a rich Telegram HTML message to chat_id with plain-text fallback."""
+) -> list[int]:
+    """Proactively send a rich Telegram HTML message to chat_id and return sent message IDs."""
     chunks = split_raw_text(text)
+    message_ids: list[int] = []
     for idx, chunk in enumerate(chunks):
         markup = reply_markup if idx == len(chunks) - 1 else None
         rendered = markdown_to_telegram_html(chunk)
         try:
-            await bot.send_message(
+            sent = await bot.send_message(
                 chat_id=chat_id,
                 text=rendered,
                 parse_mode=ParseMode.HTML,
@@ -335,12 +336,16 @@ async def send_formatted_to_chat(
             )
         except BadRequest as exc:
             logger.debug("HTML send rejected (%s); falling back to plain text", exc)
-            await bot.send_message(
+            sent = await bot.send_message(
                 chat_id=chat_id,
                 text=strip_markdown_plain(chunk),
                 reply_markup=markup,
                 disable_web_page_preview=disable_web_page_preview,
             )
+        msg_id = getattr(sent, "message_id", None)
+        if isinstance(msg_id, int):
+            message_ids.append(msg_id)
+    return message_ids
 
 
 async def edit_formatted_message(
