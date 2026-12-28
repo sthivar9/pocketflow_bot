@@ -371,6 +371,6 @@ async def edit_formatted_message(
             )
         except BadRequest as inner_exc:
             if "not modified" not in str(inner_exc).lower():
-                logger.debug("Plain edit failed: %s", inner_exc)
+                logger.warning("Plain edit failed: %s", inner_exc)
     except Exception:
-        logger.debug("Failed to edit formatted message", exc_info=True)
+        logger.warning("Failed to edit formatted message", exc_info=True)

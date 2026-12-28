@@ -491,6 +491,18 @@ async def reminders_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await send_formatted_reply(update.message, "Reminders are restricted to allowlisted chats. 🔒")
         return
     memory: ConversationMemory = context.bot_data["memory"]
+    args = context.args or []
+    if len(args) >= 2 and args[0].lower() in {"delete", "del", "remove", "rm"}:
+        raw_id = args[1].strip().lstrip("#")
+        if not raw_id.isdigit():
+            await send_formatted_reply(update.message, "Usage: `/reminders delete <id>` (for example: `/reminders delete 2`).")
+            return
+        reminder_id = int(raw_id)
+        deleted = await asyncio.to_thread(memory.delete_reminder, chat_id, reminder_id)
+        msg = f"✅ Deleted reminder `#{reminder_id}`." if deleted else f"⚠️ Reminder `#{reminder_id}` was not found."
+        await send_formatted_reply(update.message, msg)
+        return
+
     reminders = await asyncio.to_thread(memory.list_reminders, chat_id, active_only=True)
     if not reminders:
         await send_formatted_reply(update.message, "No active reminders or scheduled tasks yet! ⏰😊")
@@ -500,6 +512,7 @@ async def reminders_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         when = format_utc_for_display(r["next_run_at"], r["timezone"])
         tag = "AI task" if r["kind"] == "task" else "Reminder"
         lines.append(f"- `#{r['id']}` **[{tag} | {r['schedule_type']} `{r['schedule_value']}`]** {when} — {r['message']}")
+    lines.append("\n_Tip: delete one directly with_ `/reminders delete <id>`")
     await send_formatted_reply(update.message, "\n".join(lines))
 
 
@@ -533,12 +546,13 @@ async def handle_confirmation_callback(update: Update, context: ContextTypes.DEF
     query = update.callback_query
     if not query or not query.data or not query.message:
         return
-    await query.answer()
 
     if ":" not in query.data:
+        await query.answer()
         return
     decision, token = query.data.split(":", 1)
     if decision not in {"confirm", "cancel"}:
+        await query.answer()
         return
 
     memory: ConversationMemory = context.bot_data["memory"]
@@ -546,60 +560,85 @@ async def handle_confirmation_callback(update: Update, context: ContextTypes.DEF
     registry: ToolRegistry = context.bot_data["registry"]
     llm_fn = context.bot_data["llm_fn"]
     chat_id = query.message.chat_id
+    logger.info("Confirmation callback received: chat_id=%s decision=%s token=%s", chat_id, decision, token)
 
-    pending = await asyncio.to_thread(memory.get_pending_action, token)
-    if not pending or pending["chat_id"] != chat_id:
-        await edit_formatted_message(query.message, "That confirmation request is no longer available. 😅")
-        return
+    try:
+        pending = await asyncio.to_thread(memory.get_pending_action, token)
+        if not pending or pending["chat_id"] != chat_id:
+            await query.answer("Request no longer available.")
+            await edit_formatted_message(query.message, "That confirmation request is no longer available. 😅")
+            return
 
-    if pending["status"] != "pending":
-        await edit_formatted_message(query.message, f"Already handled ({pending['status']}). 😊")
-        return
+        if pending["status"] != "pending":
+            await query.answer(f"Already handled ({pending['status']}).")
+            await edit_formatted_message(query.message, f"Already handled ({pending['status']}). 😊")
+            return
 
-    expires_at = datetime.fromisoformat(pending["expires_at"])
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if datetime.now(timezone.utc) > expires_at:
-        await asyncio.to_thread(memory.resolve_pending_action, token, "expired")
-        await edit_formatted_message(
-            query.message,
-            "That confirmation expired. Please ask again if you still want me to do it! ⏰",
+        expires_at = datetime.fromisoformat(pending["expires_at"])
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) > expires_at:
+            await asyncio.to_thread(memory.resolve_pending_action, token, "expired")
+            await query.answer("Confirmation expired.")
+            await edit_formatted_message(
+                query.message,
+                "That confirmation expired. Please ask again if you still want me to do it! ⏰",
+            )
+            return
+
+        if decision == "cancel":
+            await asyncio.to_thread(memory.resolve_pending_action, token, "cancelled")
+            await query.answer("Cancelled.")
+            await edit_formatted_message(query.message, f"Cancelled: {pending['summary']} ❌")
+            return
+
+        resolved = await asyncio.to_thread(memory.resolve_pending_action, token, "confirmed")
+        if not resolved:
+            await query.answer("Already handled!")
+            await edit_formatted_message(query.message, "Already handled! 😊")
+            return
+
+        sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
+        tz_name = sub["timezone"] if sub else config.default_timezone
+        city = sub["city"] if sub else config.default_city
+        ctx = ToolContext(
+            chat_id=chat_id,
+            memory=memory,
+            config=config,
+            timezone=tz_name,
+            city=city,
+            now=get_local_now(tz_name),
+            llm_fn=llm_fn,
+            depth=0,
+            is_allowed=config.is_chat_allowed(chat_id),
         )
-        return
-
-    if decision == "cancel":
-        await asyncio.to_thread(memory.resolve_pending_action, token, "cancelled")
-        await edit_formatted_message(query.message, f"Cancelled: {pending['summary']} ❌")
-        return
-
-    resolved = await asyncio.to_thread(memory.resolve_pending_action, token, "confirmed")
-    if not resolved:
-        await edit_formatted_message(query.message, "Already handled! 😊")
-        return
-
-    sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
-    tz_name = sub["timezone"] if sub else config.default_timezone
-    city = sub["city"] if sub else config.default_city
-    ctx = ToolContext(
-        chat_id=chat_id,
-        memory=memory,
-        config=config,
-        timezone=tz_name,
-        city=city,
-        now=get_local_now(tz_name),
-        llm_fn=llm_fn,
-        depth=0,
-        is_allowed=config.is_chat_allowed(chat_id),
-    )
-    result = await asyncio.to_thread(
-        registry.execute,
-        pending["tool_name"],
-        pending["args"],
-        ctx,
-        confirmed=True,
-    )
-    emoji = "✅" if result.ok else "⚠️"
-    await edit_formatted_message(query.message, f"{emoji} {result.output}")
+        result = await asyncio.to_thread(
+            registry.execute,
+            pending["tool_name"],
+            pending["args"],
+            ctx,
+            confirmed=True,
+        )
+        logger.info(
+            "Confirmed action executed: chat_id=%s tool=%s ok=%s output=%s",
+            chat_id,
+            pending["tool_name"],
+            result.ok,
+            result.output,
+        )
+        emoji = "✅" if result.ok else "⚠️"
+        await query.answer(result.output[:180])
+        await edit_formatted_message(query.message, f"{emoji} {result.output}")
+    except Exception:
+        logger.exception("Confirmation callback failed for chat_id=%s token=%s", chat_id, token)
+        try:
+            await query.answer("Something went wrong — please try /reminders delete <id>.", show_alert=True)
+        except Exception:
+            pass
+        await send_formatted_reply(
+            query.message,
+            "⚠️ Couldn't complete that button action. You can delete directly with `/reminders delete <id>`.",
+        )
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -55,7 +55,11 @@ def _handle_list_reminders(ctx: ToolContext, _args: dict) -> ToolResult:
 
 
 def _handle_delete_reminder(ctx: ToolContext, args: dict) -> ToolResult:
-    reminder_id = int(args["reminder_id"])
+    raw_id = str(args.get("reminder_id", "")).strip().lstrip("#")
+    try:
+        reminder_id = int(raw_id)
+    except ValueError:
+        return ToolResult(ok=False, output=f"Invalid reminder ID: {args.get('reminder_id')!r}.")
     deleted = ctx.memory.delete_reminder(ctx.chat_id, reminder_id)
     return ToolResult(
         ok=deleted,
