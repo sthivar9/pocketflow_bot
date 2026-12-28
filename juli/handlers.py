@@ -490,9 +490,17 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     tz_name = sub["timezone"] if sub else config.default_timezone
     tz_label = format_timezone_label(tz_name)
 
+    if config.web_search_provider == "ddgs":
+        search_desc = "ddgs"
+    elif config.web_search_provider == "keenable":
+        search_desc = f"keenable ({'keyed' if config.keenable_api_key else 'keyless'}, {config.keenable_mode})"
+    else:
+        search_desc = f"auto (keenable {'keyed' if config.keenable_api_key else 'keyless'} -> ddgs)"
+
     lines = [
         "📊 **Juli System Status**",
         f"- Models: `{', '.join(config.ai_models)}`",
+        f"- Search: `{search_desc}`",
         f"- DB: `{_format_bytes(db_bytes)}` (mode=`{journal_mode}`, schema=`v{schema_ver}`)",
         f"- Allowlist: `{'STRICT' if config.require_chat_allowlist else 'OPEN'}` ({len(config.allowed_chat_ids)} chat(s))",
         f"- Quiet hours: `{config.quiet_hours_start}–{config.quiet_hours_end} {tz_label}`" if config.quiet_hours_enabled else "- Quiet hours: `OFF (24/7 alerts)`",

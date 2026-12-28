@@ -219,6 +219,11 @@ class BotConfig:
     persona_db_path: str = "data/juli_persona.db"
     message_retention_days: int = 90
     outbox_retention_days: int = 14
+    web_search_provider: str = "auto"
+    keenable_api_key: str = ""
+    keenable_base_url: str = "https://api.keenable.ai"
+    keenable_mode: str = "pro"
+    keenable_snippet_max_length: int = 400
 
     def is_chat_allowed(self, chat_id: int) -> bool:
         """Return True if allowlist is unset (non-strict mode) or chat_id is allowlisted."""
@@ -316,4 +321,17 @@ class BotConfig:
             persona_db_path=os.getenv("JULI_PERSONA_DB", "data/juli_persona.db").strip() or "data/juli_persona.db",
             message_retention_days=_parse_int("MESSAGE_RETENTION_DAYS", 90, minimum=7),
             outbox_retention_days=_parse_int("OUTBOX_RETENTION_DAYS", 14, minimum=1),
+            web_search_provider=(
+                os.getenv("WEB_SEARCH_PROVIDER", "auto").strip().lower()
+                if os.getenv("WEB_SEARCH_PROVIDER", "auto").strip().lower() in {"auto", "keenable", "ddgs"}
+                else "auto"
+            ),
+            keenable_api_key=os.getenv("KEENABLE_API_KEY", "").strip(),
+            keenable_base_url=(os.getenv("KEENABLE_BASE_URL", "https://api.keenable.ai").strip() or "https://api.keenable.ai").rstrip("/"),
+            keenable_mode=(
+                os.getenv("KEENABLE_MODE", "pro").strip().lower()
+                if os.getenv("KEENABLE_MODE", "pro").strip().lower() in {"pro", "realtime"}
+                else "pro"
+            ),
+            keenable_snippet_max_length=min(10000, _parse_int("KEENABLE_SNIPPET_MAX_LENGTH", 400, minimum=180)),
         )
