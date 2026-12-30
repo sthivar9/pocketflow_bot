@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 # Load environment variables BEFORE importing any juli modules that read defaults.
 load_dotenv()
 
+from telegram import Update  # noqa: E402
 from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters  # noqa: E402
 
 from juli.config import BotConfig  # noqa: E402
@@ -86,6 +87,7 @@ def main() -> None:
     app = (
         ApplicationBuilder()
         .token(config.bot_token)
+        .concurrent_updates(True)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
@@ -130,7 +132,7 @@ def main() -> None:
         memory.get_journal_mode(),
     )
     # Handles SIGINT/SIGTERM gracefully and invokes post_shutdown (scheduler cancel, HTTP close, WAL checkpoint).
-    app.run_polling()
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

@@ -109,6 +109,6 @@ def register_reminder_tools(registry: ToolRegistry) -> None:
             requires_confirmation=True,
             restricted=True,
             allow_in_background=False,
-            summary_fn=lambda _c, a: f"Delete reminder/task #{a.get('reminder_id')}?",
+            summary_fn=lambda _c, a: f"Delete reminder/task #{str(a.get('reminder_id', '')).strip().lstrip('#')}?",
         )
     )

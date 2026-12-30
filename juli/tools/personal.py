@@ -20,8 +20,15 @@ def _handle_list_notes(ctx: ToolContext, _args: dict) -> ToolResult:
     return ToolResult(ok=True, output="\n".join(lines))
 
 
+def _parse_id(raw: object) -> int | None:
+    cleaned = str(raw if raw is not None else "").strip().lstrip("#")
+    return int(cleaned) if cleaned.isdigit() else None
+
+
 def _handle_delete_note(ctx: ToolContext, args: dict) -> ToolResult:
-    note_id = int(args["note_id"])
+    note_id = _parse_id(args.get("note_id"))
+    if note_id is None:
+        return ToolResult(ok=False, output=f"Invalid note ID: {args.get('note_id')!r}.")
     deleted = ctx.memory.delete_note(ctx.chat_id, note_id)
     return ToolResult(
         ok=deleted,
@@ -47,7 +54,9 @@ def _handle_list_todos(ctx: ToolContext, args: dict) -> ToolResult:
 
 
 def _handle_complete_todo(ctx: ToolContext, args: dict) -> ToolResult:
-    todo_id = int(args["todo_id"])
+    todo_id = _parse_id(args.get("todo_id"))
+    if todo_id is None:
+        return ToolResult(ok=False, output=f"Invalid to-do ID: {args.get('todo_id')!r}.")
     done = ctx.memory.complete_todo(ctx.chat_id, todo_id)
     return ToolResult(
         ok=done,
@@ -56,7 +65,9 @@ def _handle_complete_todo(ctx: ToolContext, args: dict) -> ToolResult:
 
 
 def _handle_delete_todo(ctx: ToolContext, args: dict) -> ToolResult:
-    todo_id = int(args["todo_id"])
+    todo_id = _parse_id(args.get("todo_id"))
+    if todo_id is None:
+        return ToolResult(ok=False, output=f"Invalid to-do ID: {args.get('todo_id')!r}.")
     deleted = ctx.memory.delete_todo(ctx.chat_id, todo_id)
     return ToolResult(
         ok=deleted,
@@ -82,8 +93,10 @@ def _handle_list_facts(ctx: ToolContext, _args: dict) -> ToolResult:
 
 
 def _handle_delete_fact(ctx: ToolContext, args: dict) -> ToolResult:
-    fact_id = int(args["fact_id"]) if args.get("fact_id") is not None else None
+    fact_id = _parse_id(args.get("fact_id")) if args.get("fact_id") is not None else None
     key = str(args["key"]).strip() if args.get("key") else None
+    if fact_id is None and not key:
+        return ToolResult(ok=False, output="Provide a valid 'fact_id' or 'key' to delete.")
     deleted = ctx.memory.delete_fact(ctx.chat_id, fact_id=fact_id, key=key)
     target = f"#{fact_id}" if fact_id is not None else str(key)
     return ToolResult(
