@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from telegram.error import Forbidden, TimedOut
 
 from juli.config import BotConfig
-from juli.memory import ConversationMemory
+from juli.memory import CURRENT_SCHEMA_VERSION, ConversationMemory
 from juli.scheduler import _is_greeting_due_in_window, deliver_with_outbox
 
 
@@ -150,7 +150,7 @@ class OutboxAndSchedulerTests(unittest.TestCase):
         backup_path = self.memory.backup_database(backup_dir=Path(self.tmpdir.name) / "backups", keep=3)
 
         restored = ConversationMemory(db_path=backup_path)
-        self.assertEqual(restored.get_schema_version(), 3)
+        self.assertEqual(restored.get_schema_version(), CURRENT_SCHEMA_VERSION)
         self.assertEqual(restored.list_notes(1)[0]["title"], "Keep")
         self.assertEqual(restored.get_persona_state(1)["user_name"], "Aarav")
         self.assertTrue(restored.get_initiative_settings(1)["enabled"])

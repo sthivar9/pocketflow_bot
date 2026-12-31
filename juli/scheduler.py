@@ -7,12 +7,18 @@ from datetime import datetime, timezone
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
 from telegram.ext import Application
 
+from juli.cloud_backup import upload_backup_bundle
 from juli.config import BotConfig
 from juli.flows import run_agent_flow, run_greeting_flow
 from juli.formatter import send_formatted_to_chat
 from juli.initiative.delivery import deliver_next_initiative
 from juli.memory import ConversationMemory
-from juli.monitor import analyze_chat_silently, collect_fresh_alerts_for_chat, format_alert_message
+from juli.monitor import (
+    analyze_chat_silently,
+    collect_fresh_alerts_for_chat,
+    compute_alert_hash,
+    format_alert_message,
+)
 from juli.stats import BotStats
 from juli.time_utils import _parse_hhmm, compute_next_run, get_local_now, is_in_quiet_hours
 from juli.tools.registry import ToolRegistry
@@ -321,6 +327,32 @@ async def _run_idle_analysis(application: Application) -> None:
         await asyncio.to_thread(analyze_chat_silently, memory, chat_id, config, llm_fn=llm_fn)
 
 
+def _mark_alerts_seen_and_alerted(
+    memory: ConversationMemory,
+    chat_id: int,
+    alerts: list[dict],
+    *,
+    alerted_at: str | None = None,
+    record_delivery: bool = False,
+    delivered_at: str | None = None,
+) -> None:
+    for alert in alerts:
+        title = (alert.get("title") or "").strip()
+        url = (alert.get("url") or "").strip()
+        item_hash = (alert.get("item_hash") or "").strip() or compute_alert_hash(title, url)
+        memory.mark_alert_seen(chat_id, item_hash, title, url)
+        interest_id = alert.get("interest_id")
+        if interest_id is not None:
+            memory.record_interest_alerted(int(interest_id), alerted_at=alerted_at)
+        if record_delivery:
+            memory.record_alert_delivered(
+                chat_id,
+                item_hash,
+                interest_id=int(interest_id) if interest_id is not None else None,
+                delivered_at=delivered_at,
+            )
+
+
 async def _flush_queued_alerts(application: Application) -> int:
     """Deliver alerts queued during Quiet Hours once the chat exits quiet hours."""
     memory: ConversationMemory = application.bot_data["memory"]
@@ -333,13 +365,25 @@ async def _flush_queued_alerts(application: Application) -> int:
             continue
         sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
         tz_name = sub["timezone"] if sub else config.default_timezone
+        now_local = get_local_now(tz_name)
         if config.quiet_hours_enabled and is_in_quiet_hours(
-            get_local_now(tz_name),
+            now_local,
             config.quiet_hours_start,
             config.quiet_hours_end,
         ):
             continue
-        queued = await asyncio.to_thread(memory.pop_queued_alerts, chat_id)
+
+        day_prefix = now_local.strftime("%Y-%m-%d")
+        sent_today = await asyncio.to_thread(
+            memory.count_alerts_delivered_today,
+            chat_id,
+            day_prefix=day_prefix,
+        )
+        remaining_today = max(0, config.monitor_max_alerts_per_day - sent_today)
+        if remaining_today <= 0:
+            continue
+
+        queued = await asyncio.to_thread(memory.peek_queued_alerts, chat_id, limit=remaining_today)
         if not queued:
             continue
         text = format_alert_message(queued, chat_id=chat_id)
@@ -355,6 +399,17 @@ async def _flush_queued_alerts(application: Application) -> int:
             persist_history=True,
         )
         if ok:
+            queued_ids = [int(q["id"]) for q in queued]
+            await asyncio.to_thread(memory.delete_queued_alerts, chat_id, queued_ids)
+            await asyncio.to_thread(
+                _mark_alerts_seen_and_alerted,
+                memory,
+                chat_id,
+                queued,
+                alerted_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+                record_delivery=True,
+                delivered_at=now_local.replace(microsecond=0).isoformat(),
+            )
             sent_total += len(queued)
             logger.info("Flushed %d queued quiet-hours alert(s) to chat_id=%s", len(queued), chat_id)
 
@@ -362,46 +417,83 @@ async def _flush_queued_alerts(application: Application) -> int:
 
 
 async def _run_proactive_monitor(application: Application) -> None:
-    """Check for fresh news/events matching monitored interests, respecting optional Quiet Hours."""
+    """Check for fresh news/events matching monitored interests, respecting Quiet Hours and daily caps."""
     memory: ConversationMemory = application.bot_data["memory"]
     config: BotConfig = application.bot_data["config"]
+    llm_fn = application.bot_data.get("llm_fn")
     stats: BotStats | None = application.bot_data.get("stats")
     total_sent = 0
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H")
+    now_utc = datetime.now(timezone.utc)
+    stamp = now_utc.strftime("%Y%m%d%H")
+    now_utc_iso = now_utc.replace(microsecond=0).isoformat()
 
     chats = await asyncio.to_thread(memory.list_chats_with_active_interests)
     for chat_id in chats:
         if not config.is_chat_allowed(chat_id):
             continue
         try:
+            sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
+            tz_name = sub["timezone"] if sub else config.default_timezone
+            now_local = get_local_now(tz_name)
+            in_quiet = config.quiet_hours_enabled and is_in_quiet_hours(
+                now_local,
+                config.quiet_hours_start,
+                config.quiet_hours_end,
+            )
+
+            if in_quiet:
+                already_queued = await asyncio.to_thread(memory.peek_queued_alerts, chat_id)
+                budget = max(0, config.monitor_max_alerts_per_day - len(already_queued))
+            else:
+                day_prefix = now_local.strftime("%Y-%m-%d")
+                sent_today = await asyncio.to_thread(
+                    memory.count_alerts_delivered_today,
+                    chat_id,
+                    day_prefix=day_prefix,
+                )
+                budget = max(0, config.monitor_max_alerts_per_day - sent_today)
+
+            if budget <= 0:
+                continue
+
+            max_for_cycle = min(config.monitor_max_alerts_per_cycle, budget)
             alerts = await asyncio.to_thread(
                 collect_fresh_alerts_for_chat,
                 memory,
                 chat_id,
-                max_alerts=config.monitor_max_alerts_per_cycle,
+                max_alerts=max_for_cycle,
+                max_age_hours=config.alert_max_age_hours,
+                min_mentions=config.monitor_min_mentions,
+                now_utc=now_utc,
+                llm_fn=llm_fn,
             )
             if not alerts:
                 continue
 
-            sub = await asyncio.to_thread(memory.get_subscriber, chat_id)
-            tz_name = sub["timezone"] if sub else config.default_timezone
-            if config.quiet_hours_enabled and is_in_quiet_hours(
-                get_local_now(tz_name),
-                config.quiet_hours_start,
-                config.quiet_hours_end,
-            ):
-                await asyncio.to_thread(memory.queue_alerts, chat_id, alerts)
-                logger.info(
-                    "Queued %d alert(s) for chat_id=%s during quiet hours (%s–%s)",
-                    len(alerts),
-                    chat_id,
-                    config.quiet_hours_start,
-                    config.quiet_hours_end,
-                )
+            if in_quiet:
+                queued_count = await asyncio.to_thread(memory.queue_alerts, chat_id, alerts)
+                if queued_count > 0:
+                    await asyncio.to_thread(
+                        _mark_alerts_seen_and_alerted,
+                        memory,
+                        chat_id,
+                        alerts,
+                        alerted_at=now_utc_iso,
+                        record_delivery=False,
+                    )
+                    logger.info(
+                        "Queued %d alert(s) for chat_id=%s during quiet hours (%s–%s)",
+                        queued_count,
+                        chat_id,
+                        config.quiet_hours_start,
+                        config.quiet_hours_end,
+                    )
                 continue
 
             text = format_alert_message(alerts, chat_id=chat_id)
-            first_title = alerts[0].get("title", "")[:24]
+            first_key = (alerts[0].get("item_hash") or "").strip() or compute_alert_hash(
+                alerts[0].get("title", ""), alerts[0].get("url", "")
+            )
             ok = await deliver_with_outbox(
                 application.bot,
                 memory,
@@ -409,10 +501,19 @@ async def _run_proactive_monitor(application: Application) -> None:
                 chat_id,
                 text,
                 "alert",
-                f"outbox:alert:{chat_id}:{stamp}:{hash(first_title) & 0xFFFFFFFF}",
+                f"outbox:alert:{chat_id}:{stamp}:{first_key[:12]}",
                 persist_history=True,
             )
             if ok:
+                await asyncio.to_thread(
+                    _mark_alerts_seen_and_alerted,
+                    memory,
+                    chat_id,
+                    alerts,
+                    alerted_at=now_utc_iso,
+                    record_delivery=True,
+                    delivered_at=now_local.replace(microsecond=0).isoformat(),
+                )
                 total_sent += len(alerts)
                 logger.info("Sent %d proactive alert(s) to chat_id=%s", len(alerts), chat_id)
         except Exception as exc:
@@ -453,26 +554,87 @@ async def _run_initiative_tick(application: Application) -> int:
     return sent_count
 
 
-async def _run_database_backup(application: Application) -> None:
+async def _run_database_backup(
+    application: Application,
+    *,
+    timeout: float = 20.0,
+    attempts: int = 2,
+    prune_records: bool = True,
+) -> None:
     memory: ConversationMemory = application.bot_data["memory"]
     config: BotConfig = application.bot_data["config"]
     stats: BotStats | None = application.bot_data.get("stats")
+    dest = None
     try:
         dest = await asyncio.to_thread(memory.backup_database, keep=config.backup_keep_count)
         logger.info("Created SQLite online backup: %s", dest)
         if stats:
             stats.record_backup(str(dest))
-        pruned = await asyncio.to_thread(
-            memory.prune_old_records,
-            message_days=config.message_retention_days,
-            outbox_days=config.outbox_retention_days,
-        )
-        if any(pruned.values()):
-            logger.info("Retention cleanup removed: %s", pruned)
     except Exception as exc:
         logger.exception("SQLite backup failed")
         if stats:
             stats.record_backup_failure(str(exc))
+        return
+
+    if config.has_cloud_backup_config():
+        last_exc: Exception | None = None
+        for attempt in range(1, max(1, attempts) + 1):
+            try:
+                schema_ver = await asyncio.to_thread(memory.get_schema_version)
+                res = await asyncio.to_thread(
+                    upload_backup_bundle,
+                    config,
+                    conversations_snapshot_path=dest,
+                    conversations_schema_version=schema_ver,
+                    persona_db_path=config.persona_db_path,
+                    state_dir=dest.parent,
+                    timeout=timeout,
+                )
+                if res.status == "ok":
+                    logger.info(
+                        "Uploaded cloud backup (%s, %d bytes)",
+                        ",".join(res.uploaded_dbs),
+                        res.stored_bytes,
+                    )
+                elif res.status == "skipped_unchanged":
+                    logger.info("Cloud backup skipped (all databases unchanged)")
+                elif res.status == "blocked_empty":
+                    logger.error("Cloud backup blocked: %s", res.message)
+                if stats:
+                    stats.record_cloud_backup(
+                        res.status,
+                        stored_bytes=res.stored_bytes,
+                        uploaded_dbs=res.uploaded_dbs,
+                        error=res.message if res.status == "blocked_empty" else "",
+                    )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "Cloud backup attempt %d/%d failed: %s",
+                    attempt,
+                    max(1, attempts),
+                    exc,
+                )
+                if attempt < max(1, attempts):
+                    await asyncio.sleep(2.0 * attempt)
+        if last_exc is not None and stats:
+            stats.record_cloud_backup("failed", error=str(last_exc))
+
+    if prune_records:
+        try:
+            pruned = await asyncio.to_thread(
+                memory.prune_old_records,
+                message_days=config.message_retention_days,
+                outbox_days=config.outbox_retention_days,
+            )
+            if any(pruned.values()):
+                logger.info("Retention cleanup removed: %s", pruned)
+        except Exception as exc:
+            logger.exception("Retention cleanup failed")
+            if stats:
+                stats.record_error(f"retention: {exc}")
 
 
 async def scheduler_loop(application: Application) -> None:
@@ -581,6 +743,13 @@ async def post_shutdown(application: Application) -> None:
             logger.debug("Error closing LLM client", exc_info=True)
 
     memory: ConversationMemory | None = application.bot_data.get("memory")
+    config: BotConfig | None = application.bot_data.get("config")
+    if memory is not None and config is not None and config.backup_on_shutdown and config.has_cloud_backup_config():
+        try:
+            await _run_database_backup(application, timeout=10.0, attempts=1, prune_records=False)
+        except Exception:
+            logger.debug("Error running shutdown cloud backup", exc_info=True)
+
     if memory is not None:
         try:
             await asyncio.to_thread(memory.checkpoint)

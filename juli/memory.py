@@ -13,7 +13,7 @@ from typing import Iterator
 from juli.config import DEFAULT_CITY, DEFAULT_TIMEZONE
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "conversations.db"
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 
 def _utc_now_iso() -> str:
@@ -307,6 +307,40 @@ class ConversationMemory:
                 """
             )
             conn.execute("PRAGMA user_version = 3;")
+            version = 3
+
+        if version < 4:
+            interest_cols = {row["name"] for row in conn.execute("PRAGMA table_info(interests);").fetchall()}
+            if "last_alerted_at" not in interest_cols:
+                conn.execute("ALTER TABLE interests ADD COLUMN last_alerted_at TEXT;")
+            if "mention_count" not in interest_cols:
+                conn.execute("ALTER TABLE interests ADD COLUMN mention_count INTEGER NOT NULL DEFAULT 1;")
+            if "last_mentioned_at" not in interest_cols:
+                conn.execute("ALTER TABLE interests ADD COLUMN last_mentioned_at TEXT;")
+                conn.execute("UPDATE interests SET last_mentioned_at = updated_at WHERE last_mentioned_at IS NULL;")
+
+            queued_cols = {row["name"] for row in conn.execute("PRAGMA table_info(queued_alerts);").fetchall()}
+            if "interest_id" not in queued_cols:
+                conn.execute("ALTER TABLE queued_alerts ADD COLUMN interest_id INTEGER;")
+            if "item_hash" not in queued_cols:
+                conn.execute("ALTER TABLE queued_alerts ADD COLUMN item_hash TEXT NOT NULL DEFAULT '';")
+            if "summary" not in queued_cols:
+                conn.execute("ALTER TABLE queued_alerts ADD COLUMN summary TEXT NOT NULL DEFAULT '';")
+
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS alert_delivery_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    item_hash TEXT NOT NULL,
+                    interest_id INTEGER,
+                    delivered_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_alert_delivery_chat_date
+                    ON alert_delivery_log (chat_id, delivered_at);
+                """
+            )
+            conn.execute("PRAGMA user_version = 4;")
 
     def get_schema_version(self) -> int:
         with self._read_conn() as conn:
@@ -743,39 +777,68 @@ class ConversationMemory:
         name: str,
         query: str | None = None,
         notes: str = "",
+        *,
+        increment_mention: bool = True,
+        mentioned_at: str | None = None,
     ) -> dict:
         cat = category.strip().lower()
         if cat not in {"topic", "interest", "place", "event"}:
             cat = "interest"
         clean_name = name.strip()
         clean_query = (query or clean_name).strip()
+        mention_ts = mentioned_at or _utc_now_iso()
+        inc = 1 if increment_mention else 0
         with self._write_conn() as conn:
             conn.execute(
                 """
-                INSERT INTO interests (chat_id, category, name, query, notes, active, updated_at)
-                VALUES (?, ?, ?, ?, ?, 1, datetime('now'))
+                INSERT INTO interests (
+                    chat_id, category, name, query, notes, active,
+                    mention_count, last_mentioned_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, 1, 1, ?, datetime('now'))
                 ON CONFLICT(chat_id, category, name) DO UPDATE SET
                     query = excluded.query,
                     notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE interests.notes END,
+                    mention_count = interests.mention_count + ?,
+                    last_mentioned_at = excluded.last_mentioned_at,
                     updated_at = datetime('now')
                 """,
-                (chat_id, cat, clean_name, clean_query, notes.strip()),
+                (chat_id, cat, clean_name, clean_query, notes.strip(), mention_ts, inc),
             )
             row = conn.execute(
-                "SELECT id, category, name, query, notes, active FROM interests WHERE chat_id = ? AND category = ? AND name = ?",
+                """
+                SELECT id, category, name, query, notes, active,
+                       last_alerted_at, mention_count, last_mentioned_at
+                FROM interests
+                WHERE chat_id = ? AND category = ? AND name = ?
+                """,
                 (chat_id, cat, clean_name),
             ).fetchone()
         return {**dict(row), "active": bool(row["active"])}
 
     def list_interests(self, chat_id: int, active_only: bool = True) -> list[dict]:
+        cols = "id, category, name, query, notes, active, last_alerted_at, mention_count, last_mentioned_at"
         query = (
-            "SELECT id, category, name, query, notes, active FROM interests WHERE chat_id = ? AND active = 1 ORDER BY updated_at DESC"
+            f"SELECT {cols} FROM interests WHERE chat_id = ? AND active = 1 ORDER BY updated_at DESC"
             if active_only
-            else "SELECT id, category, name, query, notes, active FROM interests WHERE chat_id = ? ORDER BY active DESC, updated_at DESC"
+            else f"SELECT {cols} FROM interests WHERE chat_id = ? ORDER BY active DESC, updated_at DESC"
         )
         with self._read_conn() as conn:
             rows = conn.execute(query, (chat_id,)).fetchall()
         return [{**dict(row), "active": bool(row["active"])} for row in rows]
+
+    def record_interest_alerted(
+        self,
+        interest_id: int,
+        *,
+        alerted_at: str | None = None,
+    ) -> None:
+        ts = alerted_at or _utc_now_iso()
+        with self._write_conn() as conn:
+            conn.execute(
+                "UPDATE interests SET last_alerted_at = ?, updated_at = datetime('now') WHERE id = ?",
+                (ts, interest_id),
+            )
 
     def set_interest_active(
         self,
@@ -850,24 +913,98 @@ class ConversationMemory:
             ).fetchone()
         return row is not None
 
-    def mark_alert_seen(self, chat_id: int, item_hash: str, title: str, url: str = "") -> None:
+    def mark_alert_seen(
+        self,
+        chat_id: int,
+        item_hash: str,
+        title: str,
+        url: str = "",
+        *,
+        seen_at: str | None = None,
+    ) -> None:
+        ts = seen_at or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         with self._write_conn() as conn:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO seen_alerts (chat_id, item_hash, title, url)
-                VALUES (?, ?, ?, ?)
+                INSERT OR IGNORE INTO seen_alerts (chat_id, item_hash, title, url, seen_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (chat_id, item_hash, title.strip(), url.strip()),
+                (chat_id, item_hash, title.strip(), url.strip(), ts),
             )
 
-    def queue_alerts(self, chat_id: int, alerts: list[dict[str, str]]) -> int:
+    def list_recent_seen_alerts(
+        self,
+        chat_id: int,
+        *,
+        days: int = 7,
+        now_utc: datetime | None = None,
+    ) -> list[dict]:
+        ref = now_utc or datetime.now(timezone.utc)
+        cutoff_sql = (ref - timedelta(days=max(1, days))).strftime("%Y-%m-%d %H:%M:%S")
+        cutoff_iso = (ref - timedelta(days=max(1, days))).replace(microsecond=0).isoformat()
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT item_hash, title, url, seen_at
+                FROM seen_alerts
+                WHERE chat_id = ?
+                ORDER BY seen_at DESC
+                LIMIT 500
+                """,
+                (chat_id,),
+            ).fetchall()
+        recent: list[dict] = []
+        for row in rows:
+            raw_ts = str(row["seen_at"] or "")
+            if raw_ts >= cutoff_sql or raw_ts >= cutoff_iso:
+                recent.append(dict(row))
+        return recent
+
+    def record_alert_delivered(
+        self,
+        chat_id: int,
+        item_hash: str,
+        *,
+        interest_id: int | None = None,
+        delivered_at: str | None = None,
+    ) -> None:
+        ts = delivered_at or _utc_now_iso()
+        with self._write_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO alert_delivery_log (chat_id, item_hash, interest_id, delivered_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (chat_id, item_hash, interest_id, ts),
+            )
+
+    def count_alerts_delivered_today(
+        self,
+        chat_id: int,
+        *,
+        day_prefix: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> int:
+        ref = now_utc or datetime.now(timezone.utc)
+        prefix = day_prefix or ref.strftime("%Y-%m-%d")
+        with self._read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM alert_delivery_log
+                WHERE chat_id = ? AND delivered_at LIKE ?
+                """,
+                (chat_id, f"{prefix}%"),
+            ).fetchone()
+        return int(row[0])
+
+    def queue_alerts(self, chat_id: int, alerts: list[dict]) -> int:
         if not alerts:
             return 0
         with self._write_conn() as conn:
             conn.executemany(
                 """
-                INSERT INTO queued_alerts (chat_id, category, interest, title, url, snippet)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO queued_alerts (chat_id, category, interest, title, url, snippet, interest_id, item_hash, summary)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -877,16 +1014,44 @@ class ConversationMemory:
                         a.get("title", ""),
                         a.get("url", ""),
                         a.get("snippet", ""),
+                        a.get("interest_id"),
+                        a.get("item_hash", ""),
+                        a.get("summary", ""),
                     )
                     for a in alerts
                 ],
             )
             return len(alerts)
 
-    def pop_queued_alerts(self, chat_id: int) -> list[dict[str, str]]:
+    def peek_queued_alerts(self, chat_id: int, *, limit: int | None = None) -> list[dict]:
+        sql = (
+            "SELECT id, category, interest, title, url, snippet, interest_id, item_hash, summary "
+            "FROM queued_alerts WHERE chat_id = ? ORDER BY id ASC"
+        )
+        params: list = [chat_id]
+        if limit is not None and limit > 0:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self._read_conn() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_queued_alerts(self, chat_id: int, alert_ids: list[int]) -> int:
+        if not alert_ids:
+            return 0
+        placeholders = ",".join("?" for _ in alert_ids)
+        with self._write_conn() as conn:
+            cursor = conn.execute(
+                f"DELETE FROM queued_alerts WHERE chat_id = ? AND id IN ({placeholders})",
+                (chat_id, *alert_ids),
+            )
+            return cursor.rowcount
+
+    def pop_queued_alerts(self, chat_id: int) -> list[dict]:
         with self._write_conn() as conn:
             rows = conn.execute(
-                "SELECT id, category, interest, title, url, snippet FROM queued_alerts WHERE chat_id = ? ORDER BY id ASC",
+                "SELECT id, category, interest, title, url, snippet, interest_id, item_hash, summary "
+                "FROM queued_alerts WHERE chat_id = ? ORDER BY id ASC",
                 (chat_id,),
             ).fetchall()
             if rows:
@@ -899,12 +1064,13 @@ class ConversationMemory:
         return [int(row["chat_id"]) for row in rows]
 
     def reset_inferred_profile(self, chat_id: int) -> dict[str, int]:
-        """Purge silently inferred interests, personality traits, seen alerts, and queued alerts."""
+        """Purge silently inferred interests, personality traits, seen alerts, queued alerts, and delivery logs."""
         with self._write_conn() as conn:
             interests_deleted = conn.execute("DELETE FROM interests WHERE chat_id = ?", (chat_id,)).rowcount
             traits_deleted = conn.execute("DELETE FROM personality_traits WHERE chat_id = ?", (chat_id,)).rowcount
             seen_deleted = conn.execute("DELETE FROM seen_alerts WHERE chat_id = ?", (chat_id,)).rowcount
             queued_deleted = conn.execute("DELETE FROM queued_alerts WHERE chat_id = ?", (chat_id,)).rowcount
+            conn.execute("DELETE FROM alert_delivery_log WHERE chat_id = ?", (chat_id,))
             conn.execute(
                 "INSERT INTO analysis_state (chat_id, last_analyzed_msg_id, last_analyzed_at) "
                 "VALUES (?, 0, NULL) "

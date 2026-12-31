@@ -29,6 +29,12 @@ class BotStats:
     last_backup_at: datetime | None = None
     last_backup_path: str = ""
     consecutive_backup_failures: int = 0
+    last_cloud_backup_at: datetime | None = None
+    last_cloud_backup_bytes: int = 0
+    last_cloud_backup_status: str = "off"
+    last_cloud_backup_dbs: str = ""
+    consecutive_cloud_backup_failures: int = 0
+    last_cloud_restore_at: datetime | None = None
     last_error: str = ""
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
@@ -89,6 +95,32 @@ class BotStats:
             self.consecutive_backup_failures += 1
             self.last_error = f"backup: {error}"[:200]
 
+    def record_cloud_backup(
+        self,
+        status: str,
+        *,
+        stored_bytes: int = 0,
+        uploaded_dbs: tuple[str, ...] = (),
+        error: str = "",
+    ) -> None:
+        with self._lock:
+            self.last_cloud_backup_status = status
+            if status == "ok":
+                self.last_cloud_backup_at = datetime.now(timezone.utc)
+                self.last_cloud_backup_bytes = max(0, int(stored_bytes))
+                self.last_cloud_backup_dbs = ",".join(uploaded_dbs)
+                self.consecutive_cloud_backup_failures = 0
+            elif status == "skipped_unchanged":
+                self.consecutive_cloud_backup_failures = 0
+            elif status in {"failed", "blocked_empty"}:
+                self.consecutive_cloud_backup_failures += 1
+                if error:
+                    self.last_error = f"cloud_backup: {error}"[:200]
+
+    def record_cloud_restore(self) -> None:
+        with self._lock:
+            self.last_cloud_restore_at = datetime.now(timezone.utc)
+
     def record_error(self, message: str) -> None:
         with self._lock:
             self.last_error = message[:200]
@@ -103,6 +135,11 @@ class BotStats:
             backup_age_seconds = (
                 int((now - self.last_backup_at).total_seconds())
                 if self.last_backup_at
+                else None
+            )
+            cloud_backup_age_seconds = (
+                int((now - self.last_cloud_backup_at).total_seconds())
+                if self.last_cloud_backup_at
                 else None
             )
             return {
@@ -127,5 +164,12 @@ class BotStats:
                 "last_backup_path": self.last_backup_path,
                 "backup_age_seconds": backup_age_seconds,
                 "consecutive_backup_failures": self.consecutive_backup_failures,
+                "last_cloud_backup_at": self.last_cloud_backup_at,
+                "last_cloud_backup_bytes": self.last_cloud_backup_bytes,
+                "last_cloud_backup_status": self.last_cloud_backup_status,
+                "last_cloud_backup_dbs": self.last_cloud_backup_dbs,
+                "cloud_backup_age_seconds": cloud_backup_age_seconds,
+                "consecutive_cloud_backup_failures": self.consecutive_cloud_backup_failures,
+                "last_cloud_restore_at": self.last_cloud_restore_at,
                 "last_error": self.last_error,
             }
