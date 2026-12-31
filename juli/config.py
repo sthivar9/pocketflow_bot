@@ -195,7 +195,10 @@ class BotConfig:
     analysis_idle_minutes: int = 10
     monitor_interval_hours: float = 3.0
     monitor_max_alerts_per_cycle: int = 3
-    quiet_hours_enabled: bool = False
+    monitor_max_alerts_per_day: int = 3
+    alert_max_age_hours: float = 48.0
+    monitor_min_mentions: int = 2
+    quiet_hours_enabled: bool = True
     quiet_hours_start: str = "23:00"
     quiet_hours_end: str = "07:00"
     greeting_grace_minutes: int = 120
@@ -203,6 +206,16 @@ class BotConfig:
     scheduler_max_concurrency: int = 3
     backup_interval_hours: float = 24.0
     backup_keep_count: int = 7
+    backup_s3_endpoint: str = ""
+    backup_s3_region: str = ""
+    backup_bucket: str = ""
+    backup_key_id: str = ""
+    backup_app_key: str = ""
+    backup_prefix: str = "juli/backups"
+    backup_cloud_keep_count: int = 14
+    backup_auto_restore: bool = True
+    backup_on_shutdown: bool = True
+    backup_encryption_key: str = ""
     webhooks_config_path: str = "webhooks.json"
     allow_local_webhooks: bool = False
     pending_action_ttl_seconds: int = 600
@@ -230,6 +243,15 @@ class BotConfig:
         if self.allowed_chat_ids:
             return chat_id in self.allowed_chat_ids
         return not self.require_chat_allowlist
+
+    def has_cloud_backup_config(self) -> bool:
+        """Return True when all required S3-compatible backup credentials are configured."""
+        return bool(
+            self.backup_s3_endpoint
+            and self.backup_bucket
+            and self.backup_key_id
+            and self.backup_app_key
+        )
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -270,6 +292,33 @@ class BotConfig:
         for issue in webhook_issues:
             logger.warning("Config validation: %s", issue)
 
+        backup_endpoint = os.getenv("BACKUP_S3_ENDPOINT", "").strip().rstrip("/")
+        backup_region = os.getenv("BACKUP_S3_REGION", "").strip()
+        backup_bucket = os.getenv("BACKUP_BUCKET", "").strip()
+        backup_key_id = os.getenv("BACKUP_KEY_ID", "").strip()
+        backup_app_key = os.getenv("BACKUP_APP_KEY", "").strip()
+        backup_prefix = os.getenv("BACKUP_PREFIX", "juli/backups").strip().strip("/") or "juli/backups"
+
+        if backup_endpoint:
+            parsed_ep = urlparse(backup_endpoint)
+            if parsed_ep.scheme not in {"http", "https"} or not parsed_ep.hostname:
+                logger.warning("Invalid BACKUP_S3_ENDPOINT=%r; disabling cloud backup", backup_endpoint)
+                backup_endpoint = ""
+            elif not backup_region:
+                m_b2 = re.match(r"^s3\.([a-z0-9-]+)\.backblazeb2\.com$", parsed_ep.hostname, re.IGNORECASE)
+                backup_region = m_b2.group(1) if m_b2 else "us-east-1"
+
+        required_backup = (backup_endpoint, backup_bucket, backup_key_id, backup_app_key)
+        if any(required_backup) and not all(required_backup):
+            logger.warning(
+                "Partial cloud backup configuration detected (need BACKUP_S3_ENDPOINT, BACKUP_BUCKET, "
+                "BACKUP_KEY_ID, BACKUP_APP_KEY); disabling cloud backup"
+            )
+            backup_endpoint = ""
+            backup_bucket = ""
+            backup_key_id = ""
+            backup_app_key = ""
+
         return cls(
             bot_token=bot_token,
             ai_api_key=ai_api_key,
@@ -293,7 +342,10 @@ class BotConfig:
             analysis_idle_minutes=_parse_int("ANALYSIS_IDLE_MINUTES", 10, minimum=1),
             monitor_interval_hours=_parse_float("MONITOR_INTERVAL_HOURS", 3.0, minimum=0.25),
             monitor_max_alerts_per_cycle=_parse_int("MONITOR_MAX_ALERTS_PER_CYCLE", 3, minimum=1),
-            quiet_hours_enabled=_parse_bool("QUIET_HOURS_ENABLED", False),
+            monitor_max_alerts_per_day=_parse_int("MONITOR_MAX_ALERTS_PER_DAY", 3, minimum=1),
+            alert_max_age_hours=_parse_float("ALERT_MAX_AGE_HOURS", 48.0, minimum=1.0),
+            monitor_min_mentions=_parse_int("MONITOR_MIN_MENTIONS", 2, minimum=1),
+            quiet_hours_enabled=_parse_bool("QUIET_HOURS_ENABLED", True),
             quiet_hours_start=_validate_hhmm(os.getenv("QUIET_HOURS_START", "23:00"), "23:00", "QUIET_HOURS_START"),
             quiet_hours_end=_validate_hhmm(os.getenv("QUIET_HOURS_END", "07:00"), "07:00", "QUIET_HOURS_END"),
             greeting_grace_minutes=_parse_int("GREETING_GRACE_MINUTES", 120, minimum=1),
@@ -301,6 +353,16 @@ class BotConfig:
             scheduler_max_concurrency=_parse_int("SCHEDULER_MAX_CONCURRENCY", 3, minimum=1),
             backup_interval_hours=_parse_float("BACKUP_INTERVAL_HOURS", 24.0, minimum=1.0),
             backup_keep_count=_parse_int("BACKUP_KEEP_COUNT", 7, minimum=1),
+            backup_s3_endpoint=backup_endpoint,
+            backup_s3_region=backup_region or "us-east-1",
+            backup_bucket=backup_bucket,
+            backup_key_id=backup_key_id,
+            backup_app_key=backup_app_key,
+            backup_prefix=backup_prefix,
+            backup_cloud_keep_count=_parse_int("BACKUP_CLOUD_KEEP_COUNT", 14, minimum=1),
+            backup_auto_restore=_parse_bool("BACKUP_AUTO_RESTORE", True),
+            backup_on_shutdown=_parse_bool("BACKUP_ON_SHUTDOWN", True),
+            backup_encryption_key=os.getenv("BACKUP_ENCRYPTION_KEY", "").strip(),
             webhooks_config_path=webhooks_path,
             allow_local_webhooks=_parse_bool("ALLOW_LOCAL_WEBHOOKS", False),
             pending_action_ttl_seconds=_parse_int("PENDING_ACTION_TTL_SECONDS", 600, minimum=60),

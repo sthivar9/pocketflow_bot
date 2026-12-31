@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+import os
 from functools import partial
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -11,6 +13,7 @@ load_dotenv()
 from telegram import Update  # noqa: E402
 from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters  # noqa: E402
 
+from juli.cloud_backup import CloudBackupError, restore_latest_backup  # noqa: E402
 from juli.config import BotConfig  # noqa: E402
 from juli.handlers import (  # noqa: E402
     clear_command,
@@ -37,10 +40,11 @@ from juli.handlers import (  # noqa: E402
     weather_command,
 )
 from juli.llm import create_client, generate_reply  # noqa: E402
-from juli.memory import ConversationMemory  # noqa: E402
+from juli.memory import DEFAULT_DB_PATH, ConversationMemory  # noqa: E402
 from juli.scheduler import post_init, post_shutdown  # noqa: E402
 from juli.stats import BotStats  # noqa: E402
 from juli.tools.registry import build_default_registry  # noqa: E402
+from juli.tools.security import redact_secrets  # noqa: E402
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -53,6 +57,63 @@ for noisy_logger in ("httpx", "httpx2", "httpcore", "httpcore2", "primp"):
 logger = logging.getLogger(__name__)
 
 
+def run_startup_cloud_restore(
+    config: BotConfig,
+    stats: BotStats | None = None,
+    *,
+    db_path: Path | None = None,
+    persona_db_path: Path | None = None,
+    restore_fn=restore_latest_backup,
+) -> None:
+    """Restore missing local DBs from cloud backup before opening SQLite; fail closed on error."""
+    if not config.has_cloud_backup_config() or not config.backup_auto_restore:
+        return
+
+    main_path = db_path or Path(os.getenv("DB_PATH") or DEFAULT_DB_PATH)
+    persona_path = persona_db_path or Path(config.persona_db_path)
+
+    main_missing = not main_path.exists() or main_path.stat().st_size == 0
+    persona_missing = not persona_path.exists() or persona_path.stat().st_size == 0
+    if not main_missing and not persona_missing:
+        return
+
+    try:
+        result = restore_fn(
+            config,
+            db_path=main_path,
+            persona_db_path=persona_path,
+        )
+    except CloudBackupError as exc:
+        safe_err = redact_secrets(str(exc), (config.backup_app_key, config.backup_encryption_key))
+        logger.critical(
+            "Cloud backup restore FAILED on startup — refusing to start to avoid creating/uploading a blank database. "
+            "Error: %s. Fix credentials/BACKUP_ENCRYPTION_KEY or set BACKUP_AUTO_RESTORE=false to bypass.",
+            safe_err,
+        )
+        raise SystemExit(1) from None
+    except Exception as exc:
+        safe_err = redact_secrets(str(exc), (config.backup_app_key, config.backup_encryption_key))
+        logger.critical(
+            "Unexpected error during startup cloud backup restore — refusing to start: %s. "
+            "Fix connectivity/credentials or set BACKUP_AUTO_RESTORE=false to bypass.",
+            safe_err,
+        )
+        raise SystemExit(1) from None
+
+    if result.status == "restored":
+        logger.info(
+            "Restored %s from cloud backup (timestamp=%s, schema=v%d, bytes=%d)",
+            ",".join(result.restored_dbs),
+            result.manifest_timestamp,
+            result.schema_version,
+            result.restored_bytes,
+        )
+        if stats is not None:
+            stats.record_cloud_restore()
+    elif result.status == "not_found":
+        logger.info("No remote cloud backup manifest found (404); starting fresh SQLite database.")
+
+
 def main() -> None:
     try:
         config = BotConfig.from_env()
@@ -61,6 +122,7 @@ def main() -> None:
         return
 
     stats = BotStats()
+    run_startup_cloud_restore(config, stats)
     memory = ConversationMemory()
     imported = memory.migrate_legacy_persona_db(config.persona_db_path)
     if imported:

@@ -537,6 +537,17 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             last_bak = format_utc_for_display(snap["last_backup_at"].isoformat(), tz_name)
             age_s = snap["backup_age_seconds"]
             lines.append(f"- Last backup: `{last_bak}` (age=`{age_s}s`, fails=`{snap['consecutive_backup_failures']}`)")
+        if config.has_cloud_backup_config():
+            cb_status = snap["last_cloud_backup_status"]
+            cb_dbs = snap["last_cloud_backup_dbs"] or "-"
+            cb_size = _format_bytes(snap["last_cloud_backup_bytes"])
+            cb_age = snap["cloud_backup_age_seconds"]
+            age_part = f", age=`{cb_age}s`" if cb_age is not None else ""
+            lines.append(
+                f"- Cloud backup: `{cb_status}` (`{cb_dbs}`, `{cb_size}`{age_part}, fails=`{snap['consecutive_cloud_backup_failures']}`)"
+            )
+        else:
+            lines.append("- Cloud backup: `off`")
         if snap["last_error"]:
             lines.append(f"- Last error: `{snap['last_error']}`")
 
