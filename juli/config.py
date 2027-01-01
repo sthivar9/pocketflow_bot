@@ -27,6 +27,38 @@ DEFAULT_SYSTEM_PROMPT = (
     "Keep replies clear, warm, natural, and concise unless the user asks for detail."
 )
 
+_KNOWN_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "BOT_TOKEN", "AI_API_KEY", "AI_BASE_URL", "AI_MODEL", "AI_MODELS", "SYSTEM_PROMPT",
+        "APP_ENV", "REQUIRE_CHAT_ALLOWLIST", "ALLOWED_CHAT_IDS", "CHAT_ID",
+        "WEATHER_CITY", "USER_TIMEZONE", "GREETING_CHAT_ID", "MORNING_TIME",
+        "AFTERNOON_TIME", "EVENING_TIME", "NIGHT_TIME", "GREETING_GRACE_MINUTES",
+        "MORNING_GK_ENABLED", "NIGHT_RELEASES_ENABLED", "GITHUB_TOKEN",
+        "MAX_AGENT_STEPS", "TOOL_TIMEOUT_SECONDS", "TURN_TIMEOUT_SECONDS", "LLM_TIMEOUT_SECONDS",
+        "ANALYSIS_BATCH_SIZE", "ANALYSIS_IDLE_MINUTES", "MONITOR_INTERVAL_HOURS",
+        "MONITOR_MAX_ALERTS_PER_CYCLE", "OUTBOX_MAX_ATTEMPTS", "SCHEDULER_MAX_CONCURRENCY",
+        "QUIET_HOURS_ENABLED", "QUIET_HOURS_START", "QUIET_HOURS_END",
+        "JULI_INITIATIVE", "JULI_MAX_PER_DAY", "JULI_MIN_GAP_HOURS",
+        "JULI_MAX_UNANSWERED", "JULI_QUIET_HOURS_START", "JULI_QUIET_HOURS_END",
+        "BACKUP_INTERVAL_HOURS", "BACKUP_KEEP_COUNT", "MESSAGE_RETENTION_DAYS",
+        "OUTBOX_RETENTION_DAYS", "WEBHOOKS_CONFIG_PATH", "ALLOW_LOCAL_WEBHOOKS",
+        "PENDING_ACTION_TTL_SECONDS", "MAX_HISTORY_MESSAGES", "DB_PATH",
+        "WEB_SEARCH_PROVIDER", "KEENABLE_API_KEY", "KEENABLE_BASE_URL",
+        "KEENABLE_MODE", "KEENABLE_SNIPPET_MAX_LENGTH", "JULI_PERSONA", "JULI_PERSONA_DB",
+        "AI_MODEL_BACKGROUND", "LLM_MAX_CONCURRENCY", "LLM_BACKGROUND_MAX_CONCURRENCY",
+        "WEATHER_CACHE_TTL_MINUTES", "SEARCH_CACHE_TTL_MINUTES",
+    }
+)
+
+
+def log_unknown_env_keys() -> list[str]:
+    """Warn about Juli-like keys in the environment that are not recognised (catches typos)."""
+    unknown = sorted(k for k in os.environ if k.startswith(("JULI_", "AI_", "BOT_", "GREETING_", "KEENABLE_", "WEBHOOKS_")) and k not in _KNOWN_ENV_KEYS)
+    for key in unknown:
+        logger.warning("Unrecognised environment key %r (ignored by Juli)", key)
+    return unknown
+
+
 DEFAULT_SCHEDULE: dict[str, str] = {
     "morning": "08:00",
     "afternoon": "13:00",
@@ -80,6 +112,9 @@ def _parse_models() -> tuple[str, ...]:
 
 def _parse_chat_id_allowlist() -> frozenset[int]:
     raw = os.getenv("ALLOWED_CHAT_IDS", "").strip()
+    if not raw:
+        # Backwards-compatible alias: older .env files used CHAT_ID instead of ALLOWED_CHAT_IDS.
+        raw = os.getenv("CHAT_ID", "").strip()
     if not raw:
         return frozenset()
     allowed: set[int] = set()
@@ -237,6 +272,11 @@ class BotConfig:
     keenable_base_url: str = "https://api.keenable.ai"
     keenable_mode: str = "pro"
     keenable_snippet_max_length: int = 400
+    ai_background_model: str = ""
+    llm_max_concurrency: int = 2
+    llm_background_max_concurrency: int = 1
+    weather_cache_ttl_minutes: int = 30
+    search_cache_ttl_minutes: int = 10
 
     def is_chat_allowed(self, chat_id: int) -> bool:
         """Return True if allowlist is unset (non-strict mode) or chat_id is allowlisted."""
@@ -277,7 +317,7 @@ class BotConfig:
                 "ALLOWED_CHAT_IDS to contain at least one Telegram chat ID."
             )
 
-        raw_chat_id = os.getenv("GREETING_CHAT_ID", "").strip()
+        raw_chat_id = os.getenv("GREETING_CHAT_ID", "").strip() or os.getenv("CHAT_ID", "").strip()
         greeting_chat_id: int | None = None
         if raw_chat_id:
             try:
@@ -396,4 +436,9 @@ class BotConfig:
                 else "pro"
             ),
             keenable_snippet_max_length=min(10000, _parse_int("KEENABLE_SNIPPET_MAX_LENGTH", 400, minimum=180)),
+            ai_background_model=os.getenv("AI_MODEL_BACKGROUND", "").strip(),
+            llm_max_concurrency=_parse_int("LLM_MAX_CONCURRENCY", 2, minimum=1),
+            llm_background_max_concurrency=_parse_int("LLM_BACKGROUND_MAX_CONCURRENCY", 1, minimum=1),
+            weather_cache_ttl_minutes=_parse_int("WEATHER_CACHE_TTL_MINUTES", 30, minimum=0),
+            search_cache_ttl_minutes=_parse_int("SEARCH_CACHE_TTL_MINUTES", 10, minimum=0),
         )

@@ -14,7 +14,7 @@ from telegram import Update  # noqa: E402
 from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters  # noqa: E402
 
 from juli.cloud_backup import CloudBackupError, restore_latest_backup  # noqa: E402
-from juli.config import BotConfig  # noqa: E402
+from juli.config import BotConfig, log_unknown_env_keys  # noqa: E402
 from juli.handlers import (  # noqa: E402
     clear_command,
     export_command,
@@ -39,7 +39,7 @@ from juli.handlers import (  # noqa: E402
     todos_command,
     weather_command,
 )
-from juli.llm import create_client, generate_reply  # noqa: E402
+from juli.llm import configure_concurrency, create_client, generate_reply  # noqa: E402
 from juli.memory import DEFAULT_DB_PATH, ConversationMemory  # noqa: E402
 from juli.scheduler import post_init, post_shutdown  # noqa: E402
 from juli.stats import BotStats  # noqa: E402
@@ -116,6 +116,7 @@ def run_startup_cloud_restore(
 
 def main() -> None:
     try:
+        log_unknown_env_keys()
         config = BotConfig.from_env()
     except ValueError as exc:
         logger.error("%s", exc)
@@ -138,12 +139,27 @@ def main() -> None:
         base_url=config.ai_base_url,
         timeout=config.llm_timeout_seconds,
     )
+    configure_concurrency(
+        interactive=config.llm_max_concurrency,
+        background=config.llm_background_max_concurrency,
+    )
     llm_fn = partial(
         generate_reply,
         client=client,
         models=config.ai_models,
         system_prompt=config.system_prompt,
         stats=stats,
+    )
+    # Background jobs (greetings, analysis, scheduled tasks) use a cheaper model
+    # when configured and never compete with interactive turns for LLM slots.
+    background_models = (config.ai_background_model,) + tuple(config.ai_models) if config.ai_background_model else config.ai_models
+    background_llm_fn = partial(
+        generate_reply,
+        client=client,
+        models=background_models,
+        system_prompt=config.system_prompt,
+        stats=stats,
+        background=True,
     )
 
     app = (
@@ -159,6 +175,7 @@ def main() -> None:
     app.bot_data["registry"] = registry
     app.bot_data["llm_client"] = client
     app.bot_data["llm_fn"] = llm_fn
+    app.bot_data["background_llm_fn"] = background_llm_fn
     app.bot_data["stats"] = stats
 
     app.add_handler(CommandHandler("start", start))

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Callable
@@ -256,14 +257,12 @@ def collect_fresh_alerts_for_chat(
     city = sub["city"] if sub else ""
     fresh: list[dict] = []
 
-    for item in eligible:
-        if len(fresh) >= max_alerts:
-            break
+    def _fetch_for(item: dict) -> list[dict]:
+        """Fetch candidates for one interest (news + optional events search)."""
         interest_id = item.get("id")
         category = item["category"]
         name = item["name"]
         query = item["query"] or name
-
         candidates: list[dict] = []
         try:
             news_hits = news_fn(query, max_results=5)
@@ -300,7 +299,20 @@ def collect_fresh_alerts_for_chat(
                     )
             except Exception:
                 logger.warning("Events check failed for interest=%r (chat_id=%s)", name, chat_id)
+        return candidates
 
+    # Fetch interests concurrently (bounded) so a 5-interest chat does not serialize
+    # 5-10 HTTP round trips; dedupe/cap below stays sequential to preserve ordering.
+    fetched: list[list[dict]] = []
+    if len(eligible) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(eligible))) as pool:
+            fetched = list(pool.map(_fetch_for, eligible))
+    else:
+        fetched = [_fetch_for(item) for item in eligible]
+
+    for candidates in fetched:
+        if len(fresh) >= max_alerts:
+            break
         for cand in candidates:
             title = (cand.get("title") or "").strip()
             url = (cand.get("url") or "").strip()

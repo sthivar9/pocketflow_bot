@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from juli.coerce import parse_bool
 from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
 
 
@@ -45,7 +46,7 @@ def _handle_add_todo(ctx: ToolContext, args: dict) -> ToolResult:
 
 
 def _handle_list_todos(ctx: ToolContext, args: dict) -> ToolResult:
-    include_done = bool(args.get("include_done", False))
+    include_done = parse_bool(args.get("include_done"), False)
     todos = ctx.memory.list_todos(ctx.chat_id, include_done=include_done)
     if not todos:
         return ToolResult(ok=True, output="Your to-do list is empty!")

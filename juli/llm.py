@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from typing import Callable, Sequence
 
@@ -12,6 +13,36 @@ from juli.stats import BotStats
 from juli.tools.security import redact_secrets
 
 logger = logging.getLogger(__name__)
+
+# Concurrency budgets (O1.1): interactive turns and background jobs get separate
+# semaphores so scheduler/monitor/analysis work can never starve a user reply.
+_INTERACTIVE_SEMAPHORE = threading.BoundedSemaphore(2)
+_BACKGROUND_SEMAPHORE = threading.BoundedSemaphore(1)
+
+
+def configure_concurrency(interactive: int = 2, background: int = 1) -> None:
+    """Resize the LLM call budgets (called once from run.py using BotConfig)."""
+    global _INTERACTIVE_SEMAPHORE, _BACKGROUND_SEMAPHORE
+    _INTERACTIVE_SEMAPHORE = threading.BoundedSemaphore(max(1, interactive))
+    _BACKGROUND_SEMAPHORE = threading.BoundedSemaphore(max(1, background))
+
+
+def _semaphore_for(background: bool):
+    return _BACKGROUND_SEMAPHORE if background else _INTERACTIVE_SEMAPHORE
+
+
+def _usage_int(response: object, field: str) -> int:
+    """Best-effort extraction of a usage token count from an OpenAI-compatible response."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return 0
+    value = getattr(usage, field, None)
+    if value is None and isinstance(usage, dict):
+        value = usage.get(field)
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
 
 
 def create_client(
@@ -37,6 +68,7 @@ def generate_reply(
     max_retries_per_model: int = 2,
     retry_delay_seconds: float = 1.5,
     sleep_fn: Callable[[float], None] = time.sleep,
+    background: bool = False,
 ) -> str:
     """Send conversation messages to OpenAI-compatible API with model fallback, 429 backoff, and stats tracking."""
     active_client = client or create_client()
@@ -55,8 +87,36 @@ def generate_reply(
             candidate_models = (os.getenv("AI_MODEL") or DEFAULT_MODEL,)
 
     full_messages = [{"role": "system", "content": active_prompt}, *messages]
-    last_error: Exception | None = None
 
+    semaphore = _semaphore_for(background)
+    semaphore.acquire()
+    try:
+        return _generate_reply_locked(
+            active_client=active_client,
+            full_messages=full_messages,
+            candidate_models=candidate_models,
+            stats=stats,
+            max_retries_per_model=max_retries_per_model,
+            retry_delay_seconds=retry_delay_seconds,
+            sleep_fn=sleep_fn,
+            secret_hints=secret_hints,
+        )
+    finally:
+        semaphore.release()
+
+
+def _generate_reply_locked(
+    *,
+    active_client: OpenAI,
+    full_messages: list[dict[str, str]],
+    candidate_models: tuple[str, ...],
+    stats: BotStats | None,
+    max_retries_per_model: int,
+    retry_delay_seconds: float,
+    sleep_fn: Callable[[float], None],
+    secret_hints: tuple[str, ...],
+) -> str:
+    last_error: Exception | None = None
     for idx, candidate in enumerate(candidate_models):
         fallback_used = idx > 0
         attempts = max(1, max_retries_per_model)
@@ -70,7 +130,12 @@ def generate_reply(
                 if not content or not content.strip():
                     raise ValueError(f"LLM model {candidate!r} returned an empty response")
                 if stats is not None:
-                    stats.record_llm_call(fallback_used=fallback_used, model=candidate)
+                    stats.record_llm_call(
+                        fallback_used=fallback_used,
+                        model=candidate,
+                        prompt_tokens=_usage_int(response, "prompt_tokens"),
+                        completion_tokens=_usage_int(response, "completion_tokens"),
+                    )
                 return content.strip()
             except RateLimitError as exc:
                 last_error = exc

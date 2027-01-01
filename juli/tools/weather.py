@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import httpx
 
+from juli.cache import get_cache, ttl_minutes_from_env
 from juli.time_utils import format_timezone_label, get_local_now
+from juli.tools.http_pool import get_http_client
 from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
 from juli.tools.security import make_http_timeout
 
@@ -80,9 +82,17 @@ def fetch_weather(
     if not clean_city:
         raise ValueError("City name cannot be empty")
 
-    owns_client = client is None
     active_timeout = timeout if timeout is not None else make_http_timeout(connect=5.0, read=10.0)
-    active_client = client or httpx.Client(timeout=active_timeout)
+    active_client = client or get_http_client(timeout=active_timeout)
+
+    cache = get_cache("weather")
+    ttl = ttl_minutes_from_env("WEATHER_CACHE_TTL_MINUTES", 30)
+    # Only cache pool-driven calls (no injected client, caching enabled) so tests stay isolated.
+    cache_key = (clean_city.lower(), include_forecast, max(1, min(forecast_days, 7)))
+    if client is None and ttl > 0:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
 
     try:
         geo_resp = active_client.get(
@@ -163,10 +173,13 @@ def fetch_weather(
                 # Air quality is supplementary; keep core weather report intact.
                 pass
 
-        return "\n".join(lines)
+        report = "\n".join(lines)
+        if client is None and ttl > 0:
+            cache.set(cache_key, report, ttl_seconds=ttl)
+        return report
     finally:
-        if owns_client:
-            active_client.close()
+        # Shared per-thread client is owned by the pool; nothing to close here.
+        pass
 
 
 def _handle_get_weather(ctx: ToolContext, args: dict) -> ToolResult:

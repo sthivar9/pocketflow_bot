@@ -6,6 +6,8 @@ from urllib.parse import quote_plus
 import httpx
 import yfinance as yf
 
+from juli.cache import get_cache, ttl_minutes_from_env
+from juli.tools.http_pool import get_http_client
 from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
 from juli.tools.security import make_http_timeout, wrap_untrusted_content
 
@@ -24,12 +26,21 @@ def search_news(
     if not clean_query:
         raise ValueError("News query cannot be empty")
 
-    owns_client = client is None
     active_timeout = timeout if timeout is not None else make_http_timeout(connect=5.0, read=10.0)
-    active_client = client or httpx.Client(
+    active_client = client or get_http_client(
         timeout=active_timeout,
         headers={"User-Agent": "Mozilla/5.0 (compatible; JuliBot/1.0)"},
     )
+
+    # Identical queries (e.g. same interest across chats, or repeated cycles) hit cache.
+    cache = get_cache("news")
+    ttl = ttl_minutes_from_env("SEARCH_CACHE_TTL_MINUTES", 10)
+    cache_key = (clean_query.casefold(), max_results)
+    if client is None and ttl > 0:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+
     try:
         url = f"{GOOGLE_NEWS_RSS_URL}?q={quote_plus(clean_query)}&hl=en-IN&gl=IN&ceid=IN:en"
         resp = active_client.get(url)
@@ -51,10 +62,12 @@ def search_news(
                         "source": source,
                     }
                 )
+        if client is None and ttl > 0:
+            cache.set(cache_key, items, ttl_seconds=ttl)
         return items
     finally:
-        if owns_client:
-            active_client.close()
+        # Shared per-thread client is owned by the pool; nothing to close here.
+        pass
 
 
 def _resolve_ticker_candidates(symbol: str) -> list[str]:

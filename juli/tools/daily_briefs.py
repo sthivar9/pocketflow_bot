@@ -9,6 +9,7 @@ import httpx
 from juli.formatter import format_card
 from juli.time_utils import get_local_now
 from juli.tools.github_tool import fetch_recent_major_releases
+from juli.tools.http_pool import get_http_client
 from juli.tools.news_stocks import search_news
 from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
 from juli.tools.security import make_http_timeout, wrap_untrusted_content
@@ -56,8 +57,7 @@ def fetch_on_this_day(
     dd = f"{current.day:02d}"
     date_label = current.strftime("%B %d")
 
-    owns_client = client is None
-    active_client = client or httpx.Client(
+    active_client = client or get_http_client(
         timeout=make_http_timeout(connect=5.0, read=10.0),
         headers={"User-Agent": "JuliBot/1.0 (https://github.com/sthivar9/pocketflow_bot)"},
     )
@@ -110,8 +110,8 @@ def fetch_on_this_day(
             "india_highlights": india_highlights,
         }
     finally:
-        if owns_client:
-            active_client.close()
+        # Shared per-thread client is owned by the pool; nothing to close here.
+        pass
 
 
 def format_on_this_day_text(data: dict, *, chat_id: int = 0) -> str:
@@ -153,8 +153,7 @@ def fetch_hn_releases(
 ) -> list[dict]:
     """Fetch popular recent software launches/releases from Hacker News Algolia API."""
     since_ts = int((datetime.now(timezone.utc) - timedelta(hours=within_hours)).timestamp())
-    owns_client = client is None
-    active_client = client or httpx.Client(
+    active_client = client or get_http_client(
         timeout=make_http_timeout(connect=4.0, read=7.0),
         headers={"User-Agent": "JuliBot/1.0"},
     )
@@ -185,8 +184,8 @@ def fetch_hn_releases(
                 )
         return results[:max_items]
     finally:
-        if owns_client:
-            active_client.close()
+        # Shared per-thread client is owned by the pool; nothing to close here.
+        pass
 
 
 def fetch_today_releases(

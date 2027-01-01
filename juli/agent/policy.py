@@ -20,11 +20,3 @@ def authorize_chat(config: BotConfig, chat_id: int, *, action: str = "this featu
         reason=f"Sorry, {action} is restricted to authorized chats only. 🔒",
     )
 
-
-def ensure_production_config(config: BotConfig) -> None:
-    """Fail fast if strict allowlist enforcement is required but no chats are allowlisted."""
-    if config.require_chat_allowlist and not config.allowed_chat_ids:
-        raise ValueError(
-            "Production mode (REQUIRE_CHAT_ALLOWLIST=true / APP_ENV=production) requires "
-            "ALLOWED_CHAT_IDS to contain at least one Telegram chat ID."
-        )

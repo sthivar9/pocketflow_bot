@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 
 from juli.config import BotConfig
+from juli.tools.http_pool import get_http_client
 from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
 from juli.tools.security import make_http_timeout
 from juli.tools.web import is_safe_url
@@ -97,9 +98,8 @@ def trigger_webhook(
         headers[str(hk)] = expanded
 
     method = str(spec.get("method") or "POST").upper()
-    owns_client = client is None
     active_timeout = timeout if timeout is not None else make_http_timeout(connect=5.0, read=12.0)
-    active_client = client or httpx.Client(timeout=active_timeout, follow_redirects=False)
+    active_client = client or get_http_client(timeout=active_timeout, follow_redirects=False)
     try:
         from urllib.parse import urljoin
 
@@ -126,8 +126,8 @@ def trigger_webhook(
         snippet = resp.text.strip()[:300]
         return f"Triggered '{action_name}' successfully (HTTP {resp.status_code}). {snippet}".strip()
     finally:
-        if owns_client:
-            active_client.close()
+        # Shared per-thread client is owned by the pool; nothing to close here.
+        pass
 
 
 def _handle_list_actions(ctx: ToolContext, _args: dict) -> ToolResult:

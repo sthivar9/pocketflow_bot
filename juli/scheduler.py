@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
@@ -24,6 +25,11 @@ from juli.time_utils import _parse_hhmm, compute_next_run, get_local_now, is_in_
 from juli.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def _background_llm(application: Application):
+    """LLM callable for scheduler-driven work (background budget / cheaper model)."""
+    return application.bot_data.get("background_llm_fn") or application.bot_data["llm_fn"]
 
 
 def _is_permanent_telegram_error(exc: Exception) -> bool:
@@ -117,7 +123,7 @@ async def _run_daily_greetings(
     """Run due greetings using persistent scheduler_jobs leases and grace windows."""
     memory: ConversationMemory = application.bot_data["memory"]
     config: BotConfig = application.bot_data["config"]
-    llm_fn = application.bot_data["llm_fn"]
+    llm_fn = _background_llm(application)
     stats: BotStats | None = application.bot_data.get("stats")
     worker_id = owner_id or (stats.instance_id if stats else "scheduler")
     schedule = config.schedule
@@ -215,7 +221,7 @@ async def _run_due_reminders(application: Application, *, owner_id: str | None =
     memory: ConversationMemory = application.bot_data["memory"]
     config: BotConfig = application.bot_data["config"]
     registry: ToolRegistry = application.bot_data["registry"]
-    llm_fn = application.bot_data["llm_fn"]
+    llm_fn = _background_llm(application)
     stats: BotStats | None = application.bot_data.get("stats")
     worker_id = owner_id or (stats.instance_id if stats else "scheduler")
 
@@ -315,16 +321,28 @@ async def _run_due_reminders(application: Application, *, owner_id: str | None =
                 stats.record_error(f"reminder #{reminder_id}: {exc}")
 
 
+# Per-chat cooldown for idle analysis (O3): the scheduler ticks every 30s, so a
+# chat that just got analyzed must not be re-queued for another LLM call at once.
+_LAST_ANALYSIS_AT: dict[int, float] = {}
+
+
 async def _run_idle_analysis(application: Application) -> None:
     memory: ConversationMemory = application.bot_data["memory"]
     config: BotConfig = application.bot_data["config"]
-    llm_fn = application.bot_data["llm_fn"]
+    llm_fn = _background_llm(application)
+    cooldown_seconds = max(60.0, config.analysis_idle_minutes * 60.0)
 
     chats = await asyncio.to_thread(memory.list_chats_with_messages)
+    now = time.monotonic()
     for chat_id in chats:
         if not config.is_chat_allowed(chat_id):
             continue
-        await asyncio.to_thread(analyze_chat_silently, memory, chat_id, config, llm_fn=llm_fn)
+        last = _LAST_ANALYSIS_AT.get(chat_id)
+        if last is not None and (now - last) < cooldown_seconds:
+            continue
+        result = await asyncio.to_thread(analyze_chat_silently, memory, chat_id, config, llm_fn=llm_fn)
+        if result is not None:
+            _LAST_ANALYSIS_AT[chat_id] = time.monotonic()
 
 
 def _mark_alerts_seen_and_alerted(
@@ -733,6 +751,14 @@ async def post_shutdown(application: Application) -> None:
             await task
         except asyncio.CancelledError:
             pass
+
+    try:
+        from juli.tools.http_pool import close_all_clients
+
+        close_all_clients()
+        logger.info("Closed shared tool HTTP clients")
+    except Exception:
+        logger.debug("Error closing shared tool HTTP clients", exc_info=True)
 
     llm_client = application.bot_data.get("llm_client")
     if llm_client is not None:

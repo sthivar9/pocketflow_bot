@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
+from juli.tools.http_pool import get_http_client
 from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
 from juli.tools.security import make_http_timeout, wrap_untrusted_content
 
@@ -54,8 +55,7 @@ def search_github_repos(
     clean_query = query.strip()
     if not clean_query:
         raise ValueError("GitHub search query cannot be empty")
-    owns_client = client is None
-    active_client = client or httpx.Client(
+    active_client = client or get_http_client(
         timeout=make_http_timeout(connect=5.0, read=10.0),
         headers=_github_headers(token),
     )
@@ -83,8 +83,8 @@ def search_github_repos(
             for item in items
         ]
     finally:
-        if owns_client:
-            active_client.close()
+        # Shared per-thread client is owned by the pool; nothing to close here.
+        pass
 
 
 def get_github_repo(
@@ -97,8 +97,7 @@ def get_github_repo(
     clean = owner_repo.strip().strip("/")
     if "/" not in clean:
         raise ValueError("Expected 'owner/repo' format (e.g. 'python/cpython').")
-    owns_client = client is None
-    active_client = client or httpx.Client(
+    active_client = client or get_http_client(
         timeout=make_http_timeout(connect=5.0, read=10.0),
         headers=_github_headers(token),
     )
@@ -117,8 +116,8 @@ def get_github_repo(
             "pushed_at": str(item.get("pushed_at") or ""),
         }
     finally:
-        if owns_client:
-            active_client.close()
+        # Shared per-thread client is owned by the pool; nothing to close here.
+        pass
 
 
 def get_latest_release(
@@ -131,8 +130,7 @@ def get_latest_release(
     clean = owner_repo.strip().strip("/")
     if "/" not in clean:
         raise ValueError("Expected 'owner/repo' format (e.g. 'ollama/ollama').")
-    owns_client = client is None
-    active_client = client or httpx.Client(
+    active_client = client or get_http_client(
         timeout=make_http_timeout(connect=5.0, read=10.0),
         headers=_github_headers(token),
     )
@@ -153,8 +151,8 @@ def get_latest_release(
             "summary": summary[:220],
         }
     finally:
-        if owns_client:
-            active_client.close()
+        # Shared per-thread client is owned by the pool; nothing to close here.
+        pass
 
 
 def fetch_recent_major_releases(
@@ -170,8 +168,7 @@ def fetch_recent_major_releases(
     targets = repos or WATCHED_REPOS
     current = now_utc or datetime.now(timezone.utc)
     cutoff = current - timedelta(hours=within_hours)
-    owns_client = client is None
-    active_client = client or httpx.Client(
+    active_client = client or get_http_client(
         timeout=make_http_timeout(connect=4.0, read=6.0),
         headers=_github_headers(token),
     )
@@ -205,8 +202,8 @@ def fetch_recent_major_releases(
         fresh.sort(key=lambda x: x["published_at"], reverse=True)
         return fresh[: max(1, min(max_items, 5))]
     finally:
-        if owns_client:
-            active_client.close()
+        # Shared per-thread client is owned by the pool; nothing to close here.
+        pass
 
 
 def _handle_github_search(ctx: ToolContext, args: dict) -> ToolResult:
