@@ -126,6 +126,55 @@ class ConversationMemoryTests(unittest.TestCase):
         # Replay attempt must fail.
         self.assertFalse(self.memory.resolve_pending_action(pending["token"], "confirmed"))
 
+    def test_search_messages_and_search_history_tool(self) -> None:
+        from datetime import datetime, timezone
+
+        from juli.config import BotConfig
+        from juli.tools.registry import ToolContext, build_default_registry
+
+        self.memory.add_message(99, "user", "My RRB NTPC exam date is Dec 28")
+        self.memory.add_message(99, "assistant", "Got it, good luck for Dec 28!")
+        self.memory.add_message(99, "user", "Discount is 50% off today")
+        self.memory.add_message(100, "user", "Other chat RRB NTPC secret")
+
+        hits = self.memory.search_messages(99, "RRB NTPC")
+        self.assertEqual(len(hits), 1)
+        self.assertIn("Dec 28", hits[0]["content"])
+
+        # Wildcard characters are escaped and matched literally
+        pct_hits = self.memory.search_messages(99, "50%")
+        self.assertEqual(len(pct_hits), 1)
+        self.assertIn("50%", pct_hits[0]["content"])
+
+        cfg = BotConfig(
+            bot_token="t",
+            ai_api_key="k",
+            ai_base_url="https://api.kitani.ai/v1",
+            ai_model="m",
+            system_prompt="s",
+            default_city="Pune",
+            default_timezone="Asia/Kolkata",
+            history_limit=20,
+            schedule={"morning": "08:00"},
+        )
+        registry = build_default_registry(cfg)
+        ctx = ToolContext(
+            chat_id=99,
+            memory=self.memory,
+            config=cfg,
+            timezone="Asia/Kolkata",
+            city="Pune",
+            now=datetime.now(timezone.utc),
+            is_allowed=True,
+        )
+        res = registry.execute("search_history", {"query": "NTPC"}, ctx)
+        self.assertTrue(res.ok)
+        self.assertIn("Dec 28", res.output)
+        self.assertNotIn("Other chat", res.output)
+
+        empty_res = registry.execute("search_history", {}, ctx)
+        self.assertFalse(empty_res.ok)
+
 
 if __name__ == "__main__":
     unittest.main()

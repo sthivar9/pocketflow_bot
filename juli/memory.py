@@ -444,6 +444,55 @@ class ConversationMemory:
             ).fetchall()
         return [{"role": row["role"], "content": row["content"]} for row in reversed(rows)]
 
+    def search_messages(
+        self,
+        chat_id: int,
+        query: str = "",
+        *,
+        date_prefix: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, str]]:
+        """Search older chat messages for a chat by keyword and/or YYYY-MM-DD date prefix."""
+        clean_query = (query or "").strip()
+        clean_date = (date_prefix or "").strip()
+        if not clean_query and not clean_date:
+            return []
+
+        capped_limit = max(1, min(int(limit), 25))
+        clauses = ["chat_id = ?"]
+        params: list[object] = [chat_id]
+
+        if clean_query:
+            escaped = clean_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("content LIKE ? ESCAPE '\\'")
+            params.append(f"%{escaped}%")
+        if clean_date:
+            clauses.append("created_at LIKE ?")
+            params.append(f"{clean_date}%")
+
+        where_sql = " AND ".join(clauses)
+        params.append(capped_limit)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT role, content, created_at, message_kind
+                FROM messages
+                WHERE {where_sql}
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "role": str(row["role"]),
+                "content": str(row["content"]),
+                "created_at": str(row["created_at"] or ""),
+                "message_kind": str(row["message_kind"] or "chat"),
+            }
+            for row in reversed(rows)
+        ]
+
     def clear_history(self, chat_id: int) -> int:
         with self._write_conn() as conn:
             cursor = conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))

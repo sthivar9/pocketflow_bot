@@ -105,6 +105,37 @@ def _handle_delete_fact(ctx: ToolContext, args: dict) -> ToolResult:
     )
 
 
+def _handle_search_history(ctx: ToolContext, args: dict) -> ToolResult:
+    query = str(args.get("query") or "").strip()
+    date_prefix = str(args.get("date") or "").strip()
+    if not query and not date_prefix:
+        return ToolResult(ok=False, output="Provide 'query' (keyword) and/or 'date' (YYYY-MM-DD).")
+
+    raw_limit = args.get("limit", 10)
+    try:
+        limit = max(1, min(int(raw_limit), 25))
+    except (TypeError, ValueError):
+        limit = 10
+
+    matches = ctx.memory.search_messages(
+        ctx.chat_id,
+        query,
+        date_prefix=date_prefix or None,
+        limit=limit,
+    )
+    if not matches:
+        return ToolResult(ok=True, output="No matching messages found in past conversation history.")
+
+    lines: list[str] = []
+    for msg in matches:
+        ts = msg.get("created_at", "")
+        snippet = " ".join(msg.get("content", "").split())
+        if len(snippet) > 400:
+            snippet = snippet[:397].rstrip() + "..."
+        lines.append(f"[{ts}] {msg.get('role', 'user')}: {snippet}")
+    return ToolResult(ok=True, output="\n".join(lines))
+
+
 def register_personal_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
@@ -213,5 +244,22 @@ def register_personal_tools(registry: ToolRegistry) -> None:
             restricted=True,
             allow_in_background=False,
             summary_fn=lambda _c, a: f"Forget saved fact {a.get('key') or ('#' + str(a.get('fact_id')))}?",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="search_history",
+            description=(
+                "Search older conversation messages stored in SQLite by keyword and/or date (YYYY-MM-DD). "
+                "Use this whenever the user asks about something discussed earlier that is not in the recent chat window."
+            ),
+            parameters={
+                "query": "string (optional keyword to search)",
+                "date": "string (optional YYYY-MM-DD UTC date filter)",
+                "limit": "int (optional, default 10, max 25)",
+            },
+            handler=_handle_search_history,
+            status_label="🔎 Searching past chats...",
+            restricted=True,
         )
     )
