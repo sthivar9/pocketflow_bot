@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from juli.coerce import parse_bool
 from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
 
 
 def _handle_list_interests(ctx: ToolContext, args: dict) -> ToolResult:
-    include_muted = bool(args.get("include_muted", False))
+    include_muted = parse_bool(args.get("include_muted"), False)
     interests = ctx.memory.list_interests(ctx.chat_id, active_only=not include_muted)
     traits = ctx.memory.list_personality_traits(ctx.chat_id)
 
@@ -28,7 +29,7 @@ def _handle_list_interests(ctx: ToolContext, args: dict) -> ToolResult:
 def _handle_mute_interest(ctx: ToolContext, args: dict) -> ToolResult:
     interest_id = int(args["interest_id"]) if args.get("interest_id") is not None else None
     name = str(args["name"]).strip() if args.get("name") else None
-    active = bool(args.get("active", False))
+    active = parse_bool(args.get("active"), False)
     updated = ctx.memory.set_interest_active(ctx.chat_id, interest_id=interest_id, name=name, active=active)
     target = f"#{interest_id}" if interest_id is not None else str(name)
     state_word = "resumed" if active else "muted"

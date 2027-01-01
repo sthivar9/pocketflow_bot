@@ -10,6 +10,8 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from juli.cache import get_cache, ttl_minutes_from_env
+from juli.tools.http_pool import get_http_client
 from juli.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec
 from juli.tools.security import make_http_timeout, redact_secrets, wrap_untrusted_content
 
@@ -136,9 +138,8 @@ def keenable_search(
     if published_after and published_after.strip():
         payload["published_after"] = published_after.strip()
 
-    owns_client = client is None
     active_timeout = timeout if timeout is not None else make_http_timeout(connect=5.0, read=10.0)
-    active_client = client or httpx.Client(timeout=active_timeout)
+    active_client = client or get_http_client(timeout=active_timeout)
     try:
         resp = active_client.post(endpoint, json=payload, headers=headers)
         resp.raise_for_status()
@@ -147,8 +148,8 @@ def keenable_search(
         safe_msg = redact_secrets(str(exc), (key,) if key else ())
         raise RuntimeError(f"Keenable search failed: {safe_msg}") from None
     finally:
-        if owns_client:
-            active_client.close()
+        # Shared per-thread client is owned by the pool; nothing to close here.
+        pass
 
     items = data.get("results") if isinstance(data, dict) else []
     results: list[dict[str, str]] = []
@@ -219,12 +220,30 @@ def web_search(
     if not clean_query:
         raise ValueError("Search query cannot be empty")
 
+    # Cache identical searches briefly; only for pool-driven calls (no injected client).
+    cache = get_cache("search")
+    ttl = ttl_minutes_from_env("SEARCH_CACHE_TTL_MINUTES", 10)
+    cache_key = (
+        clean_query.casefold(),
+        max_results,
+        (site or "").strip().lower(),
+        published_after or "",
+        (provider if provider is not None else os.getenv("WEB_SEARCH_PROVIDER", "auto")).strip().lower(),
+    )
+    if client is None and ttl > 0:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+
     active_provider = (provider if provider is not None else os.getenv("WEB_SEARCH_PROVIDER", "auto")).strip().lower()
     if active_provider not in {"auto", "keenable", "ddgs"}:
         active_provider = "auto"
 
     if active_provider == "ddgs":
-        return ddgs_search(clean_query, max_results=max_results, timeout=timeout, site=site)
+        results = ddgs_search(clean_query, max_results=max_results, timeout=timeout, site=site)
+        if client is None and ttl > 0:
+            cache.set(cache_key, results, ttl_seconds=ttl)
+        return results
 
     active_key = (
         keenable_api_key if keenable_api_key is not None else os.getenv("KEENABLE_API_KEY", "")
@@ -245,7 +264,7 @@ def web_search(
         active_snip = snippet_max_length
 
     try:
-        return keenable_search(
+        results = keenable_search(
             clean_query,
             max_results=max_results,
             site=site,
@@ -257,12 +276,18 @@ def web_search(
             client=client,
             timeout=make_http_timeout(connect=5.0, read=float(max(1, timeout))),
         )
+        if client is None and ttl > 0:
+            cache.set(cache_key, results, ttl_seconds=ttl)
+        return results
     except Exception as exc:
         if active_provider == "keenable":
             raise
         safe_err = redact_secrets(str(exc), (active_key,) if active_key else ())
         logger.warning("Keenable search unavailable (%s); falling back to DuckDuckGo", safe_err)
-        return ddgs_search(clean_query, max_results=max_results, timeout=timeout, site=site)
+        results = ddgs_search(clean_query, max_results=max_results, timeout=timeout, site=site)
+        if client is None and ttl > 0:
+            cache.set(cache_key, results, ttl_seconds=ttl)
+        return results
 
 
 def fetch_webpage(
@@ -274,9 +299,8 @@ def fetch_webpage(
 ) -> str:
     """Fetch and extract readable text from an HTML or plain-text webpage safely."""
     current_url = url.strip()
-    owns_client = client is None
     active_timeout = timeout if timeout is not None else make_http_timeout(connect=5.0, read=10.0)
-    active_client = client or httpx.Client(
+    active_client = client or get_http_client(
         timeout=active_timeout,
         follow_redirects=False,
         headers={"User-Agent": "Mozilla/5.0 (compatible; JuliBot/1.0)"},
@@ -326,8 +350,8 @@ def fetch_webpage(
             return f"{cleaned[:max_chars]}\n\n...[truncated to {max_chars} chars]"
         return cleaned
     finally:
-        if owns_client:
-            active_client.close()
+        # Shared per-thread client is owned by the pool; nothing to close here.
+        pass
 
 
 def _handle_web_search(ctx: ToolContext, args: dict) -> ToolResult:

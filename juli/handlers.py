@@ -521,6 +521,10 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         lines.append(
             f"- LLM calls: **{snap['llm_calls']}** (fallbacks=`{snap['llm_fallbacks']}`, failures=`{snap['llm_failures']}`)"
         )
+        if snap["llm_prompt_tokens"] or snap["llm_completion_tokens"]:
+            lines.append(
+                f"- Tokens: prompt=`{snap['llm_prompt_tokens']}`, completion=`{snap['llm_completion_tokens']}`"
+            )
         if snap["last_llm_success_at"]:
             last_ok = format_utc_for_display(snap["last_llm_success_at"].isoformat(), tz_name)
             lines.append(f"- Last LLM OK: `{last_ok}` (`{snap['last_llm_model'] or config.ai_model}`)")
@@ -925,5 +929,5 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     # Fire-and-forget silent batch check (runs only if >= ANALYSIS_BATCH_SIZE unanalyzed messages).
     if config.is_chat_allowed(chat_id):
         asyncio.create_task(
-            asyncio.to_thread(analyze_chat_silently, memory, chat_id, config, llm_fn=llm_fn)
+            asyncio.to_thread(analyze_chat_silently, memory, chat_id, config, llm_fn=context.bot_data.get("background_llm_fn") or llm_fn)
         )

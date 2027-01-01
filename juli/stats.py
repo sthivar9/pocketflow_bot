@@ -17,6 +17,8 @@ class BotStats:
     llm_calls: int = 0
     llm_fallbacks: int = 0
     llm_failures: int = 0
+    llm_prompt_tokens: int = 0
+    llm_completion_tokens: int = 0
     last_llm_success_at: datetime | None = None
     last_llm_model: str = ""
     tool_successes: int = 0
@@ -49,9 +51,13 @@ class BotStats:
         failed: bool = False,
         error: str = "",
         model: str = "",
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
     ) -> None:
         with self._lock:
             self.llm_calls += 1
+            self.llm_prompt_tokens += max(0, int(prompt_tokens or 0))
+            self.llm_completion_tokens += max(0, int(completion_tokens or 0))
             if fallback_used:
                 self.llm_fallbacks += 1
             if failed:
@@ -150,6 +156,8 @@ class BotStats:
                 "llm_calls": self.llm_calls,
                 "llm_fallbacks": self.llm_fallbacks,
                 "llm_failures": self.llm_failures,
+                "llm_prompt_tokens": self.llm_prompt_tokens,
+                "llm_completion_tokens": self.llm_completion_tokens,
                 "last_llm_success_at": self.last_llm_success_at,
                 "last_llm_model": self.last_llm_model,
                 "tool_successes": self.tool_successes,

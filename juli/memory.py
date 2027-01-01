@@ -35,6 +35,8 @@ class ConversationMemory:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        # NORMAL is safe with WAL: commits skip per-write fsync without risking corruption.
+        conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
     @contextmanager
