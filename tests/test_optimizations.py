@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -153,37 +154,53 @@ class MonitorParallelTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.memory = ConversationMemory(db_path=Path(self.tmpdir.name) / "test.db")
+        self.now = datetime(2026, 12, 30, 10, 0, 0, tzinfo=timezone.utc)
 
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
 
-    def test_parallel_fetch_still_dedupes_and_orders(self) -> None:
-        for name in ("alpha", "beta", "gamma"):
-            self.memory.upsert_interest(42, "topic", name)
+    def _fresh_ts(self, hours_ago: float = 2.0) -> str:
+        return (self.now - timedelta(hours=hours_ago)).isoformat()
 
-        def fake_news(query, max_results=3):
-            return [{"title": f"Fresh about {query}", "url": f"https://n.test/{query}", "source": "src"}]
+    def test_parallel_fetch_preserves_order_and_caps(self) -> None:
+        # New monitor contract: interests need >=2 mentions and fresh pub_dates.
+        for name in ("alpha", "beta", "gamma"):
+            for _ in range(2):
+                self.memory.upsert_interest(42, "topic", name, mentioned_at=self._fresh_ts(1))
+
+        def fake_news(query, max_results=5):
+            return [
+                {
+                    "title": f"Fresh about {query}",
+                    "url": f"https://n.test/{query}",
+                    "pub_date": self._fresh_ts(1),
+                }
+            ]
 
         alerts = collect_fresh_alerts_for_chat(
             self.memory,
             42,
             max_alerts=2,
+            now_utc=self.now,
             news_fn=fake_news,
-            web_fn=lambda _q, max_results=2: [],
+            web_fn=lambda _q, max_results=3: [],
         )
         self.assertEqual(len(alerts), 2)
+        # Parallel fetch must not scramble the deterministic interest order.
         self.assertEqual(alerts[0]["interest"], "alpha")
+        self.assertEqual(alerts[1]["interest"], "beta")
 
-        # Second call re-emits nothing already seen (alpha/beta are marked); gamma was
-        # never consumed because the cycle cap hit first, so it arrives next time.
+        # collect_fresh_alerts_for_chat no longer marks seen (callers do after delivery),
+        # so a repeat call re-selects the same items until the caller persists them.
         again = collect_fresh_alerts_for_chat(
             self.memory,
             42,
             max_alerts=2,
+            now_utc=self.now,
             news_fn=fake_news,
-            web_fn=lambda _q, max_results=2: [],
+            web_fn=lambda _q, max_results=3: [],
         )
-        self.assertEqual([a["interest"] for a in again], ["gamma"])
+        self.assertEqual([a["interest"] for a in again], ["alpha", "beta"])
 
 
 class ConfigCliTests(unittest.TestCase):
