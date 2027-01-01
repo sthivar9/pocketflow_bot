@@ -81,6 +81,12 @@ def _handle_save_fact(ctx: ToolContext, args: dict) -> ToolResult:
     if not key or not value:
         return ToolResult(ok=False, output="Both 'key' and 'value' are required.")
     fact = ctx.memory.upsert_fact(ctx.chat_id, key, value)
+    if key.lower() == "city":
+        sub = ctx.memory.upsert_subscriber(ctx.chat_id, city=value)
+        return ToolResult(
+            ok=True,
+            output=f"Remembered {fact['key']} = {fact['value']} (#{fact['id']}) and updated your system city to {sub['city']}.",
+        )
     return ToolResult(ok=True, output=f"Remembered {fact['key']} = {fact['value']} (#{fact['id']}).")
 
 

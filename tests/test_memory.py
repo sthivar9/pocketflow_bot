@@ -175,6 +175,37 @@ class ConversationMemoryTests(unittest.TestCase):
         empty_res = registry.execute("search_history", {}, ctx)
         self.assertFalse(empty_res.ok)
 
+    def test_save_fact_city_syncs_subscriber_city(self) -> None:
+        from juli.config import BotConfig
+        from juli.tools.registry import ToolContext, build_default_registry
+
+        self.memory.upsert_subscriber(101, city="New Delhi", timezone="Asia/Kolkata")
+        cfg = BotConfig(
+            bot_token="t",
+            ai_api_key="k",
+            ai_base_url="https://api.kitani.ai/v1",
+            ai_model="m",
+            system_prompt="s",
+            default_city="New Delhi",
+            default_timezone="Asia/Kolkata",
+            history_limit=20,
+            schedule={"morning": "08:00"},
+        )
+        registry = build_default_registry(cfg)
+        ctx = ToolContext(
+            chat_id=101,
+            memory=self.memory,
+            config=cfg,
+            timezone="Asia/Kolkata",
+            city="New Delhi",
+            now=datetime.now(timezone.utc),
+            is_allowed=True,
+        )
+        res = registry.execute("save_fact", {"key": "City", "value": "Khardi, Maharashtra, India"}, ctx)
+        self.assertTrue(res.ok)
+        self.assertIn("Khardi, Maharashtra, India", res.output)
+        self.assertEqual(self.memory.get_subscriber(101)["city"], "Khardi, Maharashtra, India")
+
 
 if __name__ == "__main__":
     unittest.main()
