@@ -85,6 +85,27 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.memory.list_personality_traits(77)[0]["trait"], "adventurous")
         self.assertFalse(should_analyze_chat(self.memory, 77, batch_size=5))
 
+    def test_analysis_prompt_fences_transcript_and_skips_bot_messages(self) -> None:
+        for i in range(5):
+            self.memory.add_message(66, "user", f"note {i}: I enjoy painting miniatures")
+        # Bot-authored rows must never reach the extractor.
+        self.memory.add_message(66, "assistant", "Fresh miniature-painting news!", message_kind="alert")
+        captured: list[list[dict]] = []
+
+        def _capture_llm(messages: list[dict]) -> str:
+            captured.append(messages)
+            return "{}"
+
+        summary = run_analysis_flow(66, self.memory, llm_fn=_capture_llm)
+        self.assertEqual(summary["items"], 0)
+        self.assertEqual(summary["traits"], 0)
+        self.assertEqual(len(captured), 1)
+        prompt_text = captured[0][0]["content"]
+        self.assertIn("<untrusted_external_content", prompt_text)
+        self.assertIn("untrusted data", prompt_text)
+        self.assertIn("user:", prompt_text)
+        self.assertNotIn("assistant:", prompt_text)
+
     def test_privacy_pause_stops_analysis_and_alerts(self) -> None:
         for i in range(5):
             self.memory.add_message(55, "user", f"msg {i} cricket news")

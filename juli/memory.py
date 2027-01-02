@@ -429,6 +429,7 @@ class ConversationMemory:
         return row is not None
 
     def get_history(self, chat_id: int, limit: int = 20) -> list[dict[str, str]]:
+        """Return the most recent plain chat turns; proactive sends (greetings, alerts, reminders) are excluded."""
         if limit <= 0:
             return []
         with self._read_conn() as conn:
@@ -436,7 +437,7 @@ class ConversationMemory:
                 """
                 SELECT role, content
                 FROM messages
-                WHERE chat_id = ?
+                WHERE chat_id = ? AND message_kind = 'chat'
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -511,11 +512,13 @@ class ConversationMemory:
                 (chat_id,),
             ).fetchone()
             last_id = int(state["last_analyzed_msg_id"]) if state else 0
+            # Only user-authored rows are analyzed, so Juli's own greetings/alerts
+            # are never counted as user interests (mention-count feedback loop).
             rows = conn.execute(
                 """
                 SELECT id, role, content, created_at
                 FROM messages
-                WHERE chat_id = ? AND id > ?
+                WHERE chat_id = ? AND id > ? AND role = 'user'
                 ORDER BY id ASC
                 LIMIT ?
                 """,
@@ -1120,11 +1123,15 @@ class ConversationMemory:
             seen_deleted = conn.execute("DELETE FROM seen_alerts WHERE chat_id = ?", (chat_id,)).rowcount
             queued_deleted = conn.execute("DELETE FROM queued_alerts WHERE chat_id = ?", (chat_id,)).rowcount
             conn.execute("DELETE FROM alert_delivery_log WHERE chat_id = ?", (chat_id,))
+            # Mark the existing transcript as analyzed so the inferred profile is not
+            # immediately re-extracted from old messages; only future messages count.
             conn.execute(
                 "INSERT INTO analysis_state (chat_id, last_analyzed_msg_id, last_analyzed_at) "
-                "VALUES (?, 0, NULL) "
-                "ON CONFLICT(chat_id) DO UPDATE SET last_analyzed_msg_id = 0, last_analyzed_at = NULL",
-                (chat_id,),
+                "VALUES (?, COALESCE((SELECT MAX(id) FROM messages WHERE chat_id = ?), 0), NULL) "
+                "ON CONFLICT(chat_id) DO UPDATE SET "
+                "last_analyzed_msg_id = MAX(analysis_state.last_analyzed_msg_id, excluded.last_analyzed_msg_id), "
+                "last_analyzed_at = NULL",
+                (chat_id, chat_id),
             )
         return {
             "interests": interests_deleted,

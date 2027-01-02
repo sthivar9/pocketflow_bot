@@ -74,9 +74,11 @@ class OutboxAndSchedulerTests(unittest.TestCase):
         self.assertTrue(ok1)
         self.assertTrue(ok2)
         self.assertEqual(bot.send_message.await_count, 1)
-        history = self.memory.get_history(10)
-        self.assertEqual(len(history), 1)
-        self.assertEqual(history[0]["content"], "Good morning!")
+        # The greeting is persisted (dedup relies on it) but excluded from chat-history context.
+        self.assertEqual(self.memory.get_history(10), [])
+        persisted = self.memory.search_messages(10, query="Good morning")
+        self.assertEqual(len(persisted), 1)
+        self.assertEqual(persisted[0]["message_kind"], "greeting:morning")
         self.assertEqual(self.memory.get_outbox_stats()["sent"], 1)
 
     def test_outbox_retries_transient_and_stops_on_permanent_error(self) -> None:

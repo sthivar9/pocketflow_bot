@@ -79,6 +79,46 @@ class ConversationMemoryTests(unittest.TestCase):
         self.assertEqual(self.memory.list_facts(1)[0]["value"], "Bruno the dog")
         self.assertEqual(self.memory.list_interests(1)[0]["name"], "SpaceX")
 
+    def test_get_history_excludes_proactive_message_kinds(self) -> None:
+        self.memory.add_message(3, "user", "hello there")
+        self.memory.add_message(3, "assistant", "Good morning! Sunny in Pune.", message_kind="greeting:morning")
+        self.memory.add_message(3, "assistant", "Fresh updates spotted", message_kind="alert")
+        self.memory.add_message(3, "assistant", "Time for your standup!", message_kind="reminder")
+        self.memory.add_message(3, "assistant", "Here's what I found.")
+
+        history = self.memory.get_history(3)
+        self.assertEqual(
+            [(m["role"], m["content"]) for m in history],
+            [("user", "hello there"), ("assistant", "Here's what I found.")],
+        )
+
+    def test_get_unanalyzed_messages_returns_only_user_rows(self) -> None:
+        self.memory.add_message(4, "user", "I love chess")
+        self.memory.add_message(4, "assistant", "Fresh chess tournament news!", message_kind="alert")
+        self.memory.add_message(4, "assistant", "Good morning! Chess day today.", message_kind="greeting:morning")
+
+        rows = self.memory.get_unanalyzed_messages(4)
+        self.assertEqual([r["role"] for r in rows], ["user"])
+        self.assertIn("chess", rows[0]["content"])
+
+    def test_privacy_reset_marks_existing_history_analyzed(self) -> None:
+        self.memory.add_message(8, "user", "I follow F1 racing closely")
+        self.memory.upsert_interest(8, "topic", "F1")
+        self.memory.upsert_personality_trait(8, "motorsport fan", "talks about F1 often")
+
+        counts = self.memory.reset_inferred_profile(8)
+        self.assertEqual(counts["interests"], 1)
+        self.assertEqual(counts["personality_traits"], 1)
+        self.assertEqual(self.memory.list_interests(8), [])
+        # Old transcript must NOT be re-analyzed after the reset.
+        self.assertEqual(self.memory.get_unanalyzed_messages(8), [])
+
+        # Messages arriving after the reset still get analyzed.
+        self.memory.add_message(8, "user", "Actually now I love baking sourdough")
+        rows = self.memory.get_unanalyzed_messages(8)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("sourdough", rows[0]["content"])
+
     def test_privacy_controls_export_and_queued_alerts(self) -> None:
         self.memory.upsert_subscriber(7, city="Mumbai")
         self.memory.upsert_fact(7, "name", "Sam")
